@@ -1,0 +1,108 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Tap highlight off for touch remotes */
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Tabular figures for consistent numerical readouts */
+* {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Light theme (default) */
+:root {
+  --canvas: #F5F7FA;
+  --surface: #FFFFFF;
+  --raised: #ECEEF4;
+  --border: #11182714;
+  --border-strong: #11182724;
+  --primary: #111827;
+  --secondary: #4B5565;
+  --muted: #6B7487;
+  --accent: #0891B2;
+  --accent-text: #155E75;
+  --success: #16A34A;
+  --track: #11182714;
+  --disc-outer: #F3F6FA;
+  --disc-mid: #F7F9FC;
+  --disc-inner: #FBFCFE;
+  /* shadcn/ui */
+  --input: #11182714;
+  --destructive: #DC2626;
+}
+
+/* Dark theme */
+.dark {
+  --canvas: #0B0D14;
+  --surface: #11141C;
+  --raised: #1A1E28;
+  --border: #EEF0F514;
+  --border-strong: #EEF0F529;
+  --primary: #EEF0F5;
+  --secondary: #A3A9B8;
+  --muted: #7A8296;
+  --accent: #22D3EE;
+  --accent-text: #22D3EE;
+  --success: #4CC38A;
+  --track: #232A38;
+  --disc-outer: #0E1119;
+  --disc-mid: #10141C;
+  --disc-inner: #131822;
+  /* shadcn/ui */
+  --input: #EEF0F514;
+  --destructive: #F87171;
+}
+
+body {
+  background-color: var(--canvas);
+  color: var(--primary);
+}
+
+@keyframes stream-dash {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.animate-stream {
+  stroke-dasharray: 6 6;
+  animation: stream-dash 1.2s linear infinite;
+}
+
+@keyframes radar-pulse {
+  0% {
+    transform: scale(0.98);
+    opacity: 0.7;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 0.2;
+  }
+  100% {
+    transform: scale(0.98);
+    opacity: 0.7;
+  }
+}
+
+.animate-radar-pulse {
+  animation: radar-pulse 2.5s ease-in-out infinite;
+}
