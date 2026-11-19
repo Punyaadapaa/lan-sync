@@ -205,7 +205,7 @@ func (e *Engine) join(p *peer) error {
 			return err
 		}
 		if msg.Type == "" {
-			continue // control frame, already answered
+			continue
 		}
 		if msg.Type != "hello" {
 			attempt++

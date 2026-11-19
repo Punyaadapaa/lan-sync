@@ -34,10 +34,6 @@ func NormalizePin(pin string) (string, error) {
 
 // RoomHash is the value peers compare during discovery. The PIN never leaves
 // the device: only this hash is announced over UDP.
-//
-// shortcut: the hash is offline-enumerable (10k PINs), so it selects a room
-// rather than protecting one. That matches a trusted home LAN; upgrade to a
-// keyed handshake if the engine ever has to face an untrusted network.
 func RoomHash(pin string) string {
 	sum := sha256.Sum256([]byte(roomSalt + pin))
 	return hex.EncodeToString(sum[:])

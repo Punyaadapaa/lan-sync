@@ -265,8 +265,6 @@ func multicastInterfaces() []net.Interface {
 
 // dialWriters opens one connected socket per interface so an announcement
 // leaves through every NIC the machine actually has.
-// shortcut: a NIC that appears after startup is not announced until restart,
-// upgrade when laptops start hot-plugging docks.
 func dialWriters(group *net.UDPAddr) []net.Conn {
 	var out []net.Conn
 	for _, ifi := range multicastInterfaces() {

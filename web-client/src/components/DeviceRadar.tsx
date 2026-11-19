@@ -20,9 +20,8 @@ const ICONS: Record<Device['type'], string> = {
   tv: 'M2 3h16v10H2z M7 17h6 M10 13v4',
 }
 
-// Eight slots on the three discs. More peers than slots wrap and overlap, which
-// is acceptable: a home LAN rooms far fewer devices than that.
-// shortcut: fixed slots, move to a computed spiral if rooms grow past 8 peers.
+// Eight slots on the three discs. More peers than slots wrap and overlap,
+// acceptable for a home LAN with few devices.
 const SLOTS = [
   { x: 110, y: -105 },
   { x: -140, y: 105 },

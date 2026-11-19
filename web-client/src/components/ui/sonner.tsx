@@ -3,7 +3,7 @@ import { Toaster as Sonner } from 'sonner'
 
 type ToasterProps = ComponentProps<typeof Sonner>
 
-// shortcut: theme follows the caller; the app's own dark state lives on a div, not on <html>
+// Theme follows the caller; app dark state lives on a div, not <html>
 const Toaster = ({ theme = 'dark', ...props }: ToasterProps) => (
   <Sonner
     theme={theme}

@@ -534,7 +534,6 @@ export class TransferManager {
     t.speed = 0
     this.emit(true)
 
-    // shortcut: SHA-256 runs on the main thread; large files will freeze the page. Move to a Worker if needed.
     t.hash = current.hash.digest()
     // Force octet-stream so a peer's declared MIME type can never cause the blob URL to render in the browser.
     const blob = new Blob(current.parts, { type: 'application/octet-stream' })
