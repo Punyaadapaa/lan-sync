@@ -1,7 +1,8 @@
 # Build output
 node_modules/
 web-client/dist/
-core-engine/web-dist/
+core-engine/web-dist/*
+!core-engine/web-dist/.gitkeep
 core-engine/*.exe
 core-engine/lansync
 

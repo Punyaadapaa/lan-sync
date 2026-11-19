@@ -1,0 +1,352 @@
+// Package server is the LAN-Sync room: an HTTPS surface for the web client, a
+// WebSocket that relays signaling and clipboard, and the peer list the radar
+// draws.
+package server
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gobwas/ws"
+
+	"github.com/lansync/core-engine/internal/discovery"
+	"github.com/lansync/core-engine/internal/lan"
+	"github.com/lansync/core-engine/internal/security"
+)
+
+// Config is everything the engine needs to answer a request.
+type Config struct {
+	Pin       string
+	RoomHash  string
+	Name      string
+	PeerID    string
+	Kind      string
+	Version   string
+	Web       fs.FS
+	Discovery *discovery.Discovery
+}
+
+// Engine holds one room for the lifetime of the process.
+type Engine struct {
+	cfg     Config
+	hub     *hub
+	started time.Time
+}
+
+// New builds the engine. A nil Discovery is fine: browsers on this machine
+// still work, only LAN peer discovery is off.
+func New(cfg Config) *Engine {
+	if cfg.Kind == "" {
+		cfg.Kind = "host"
+	}
+	return &Engine{cfg: cfg, hub: newHub(), started: time.Now()}
+}
+
+// Handler returns the full HTTP surface, ready for http.Server.
+func (e *Engine) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", e.handleHealth)
+	mux.HandleFunc("GET /api/room", e.handleRoom)
+	mux.HandleFunc("GET /api/peers", e.handlePeers)
+	mux.HandleFunc("/ws", e.handleWS)
+	mux.Handle("/", clientHandler(e.cfg.Web))
+	return securityHeaders(mux)
+}
+
+// clientHandler serves the embedded build, or a page explaining how to make
+// one when the engine was compiled before `make build-web`.
+func clientHandler(web fs.FS) http.Handler {
+	if _, err := fs.Stat(web, "index.html"); err == nil {
+		return http.FileServerFS(web)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = io.WriteString(w, notBuiltPage)
+	})
+}
+
+const notBuiltPage = `<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LAN-Sync</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0; min-height: 100vh; display: grid; place-items: center;
+        background: #0b0d14; color: #eef0f5;
+        font-family: 'Segoe UI', system-ui, sans-serif;
+      }
+      main { max-width: 34rem; padding: 2rem; text-align: center; }
+      h1 { font-size: 1.25rem; font-weight: 600; margin: 0 0 0.5rem; }
+      p { color: #a3a9b8; font-size: 0.875rem; line-height: 1.6; margin: 0 0 1rem; }
+      code {
+        font-family: Consolas, ui-monospace, monospace;
+        background: #1a1e28; border-radius: 6px; padding: 0.15rem 0.4rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Web client not built yet</h1>
+      <p>
+        This binary was compiled without the React bundle. Run
+        <code>make build-web</code> (or <code>npm run build</code> in
+        <code>web-client</code> and copy <code>dist</code> into
+        <code>core-engine/web-dist</code>), then rebuild the engine.
+      </p>
+      <p>The API is already live: <code>/api/health</code>, <code>/api/peers</code>.</p>
+    </main>
+  </body>
+</html>
+`
+
+// Close drops every attached client.
+func (e *Engine) Close() {
+	for _, p := range e.hub.list() {
+		p.close()
+	}
+}
+
+func (e *Engine) handleHealth(w http.ResponseWriter, r *http.Request) {
+	lanPeers := 0
+	if e.cfg.Discovery != nil {
+		lanPeers = len(e.cfg.Discovery.Peers())
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":        "ok",
+		"version":       e.cfg.Version,
+		"uptimeSeconds": int(time.Since(e.started).Seconds()),
+		"peers":         lanPeers + len(e.hub.list()),
+	})
+}
+
+// handleRoom hands out the PIN only to the machine running the engine. A
+// phone must be told the PIN by the person holding the host, which is the
+// whole point of the room.
+func (e *Engine) handleRoom(w http.ResponseWriter, r *http.Request) {
+	if !isLocalRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "the room PIN is only readable on the host device",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"pin": e.cfg.Pin})
+}
+
+func (e *Engine) handlePeers(w http.ResponseWriter, r *http.Request) {
+	self := peerInfo{ID: e.cfg.PeerID, Name: e.cfg.Name, Kind: e.cfg.Kind}
+
+	peers := make([]peerInfo, 0, 8)
+	if e.cfg.Discovery != nil {
+		for _, p := range e.cfg.Discovery.Peers() {
+			peers = append(peers, peerInfo{ID: p.ID, Name: p.Name, Kind: p.Kind, Addr: p.Addr, Source: "lan"})
+		}
+	}
+	for _, p := range e.hub.infos() {
+		peers = append(peers, p)
+	}
+
+	writeJSON(w, http.StatusOK, struct {
+		Self  peerInfo   `json:"self"`
+		Peers []peerInfo `json:"peers"`
+	}{Self: self, Peers: peers})
+}
+
+func (e *Engine) handleWS(w http.ResponseWriter, r *http.Request) {
+	conn, rw, _, err := ws.UpgradeHTTP(r, w)
+	if err != nil {
+		return
+	}
+
+	p := newPeer(conn, rw, r.RemoteAddr)
+	joined := false
+	defer func() {
+		if joined {
+			e.hub.remove(p)
+			info := p.info()
+			b, _ := json.Marshal(outbound{Type: "peer_leave", Peer: &info})
+			e.hub.broadcast(p, b)
+		}
+		p.close()
+	}()
+
+	if err := e.join(p); err != nil {
+		return
+	}
+	joined = true
+
+	go p.writeLoop()
+	e.readLoop(p)
+}
+
+// join reads hellos until one is acceptable. Nothing is written through the
+// queue yet: no writer goroutine exists, so handshake replies go out inline.
+func (e *Engine) join(p *peer) error {
+	_ = p.conn.SetReadDeadline(time.Now().Add(helloTimeout))
+
+	for attempt := 0; attempt < joinAttempts; {
+		msg, err := readMessage(p)
+		if err != nil {
+			return err
+		}
+		if msg.Type == "" {
+			continue // control frame, already answered
+		}
+		if msg.Type != "hello" {
+			attempt++
+			p.writeInline(errorMessage("expected_hello", `the first message must be {"type":"hello"}`))
+			continue
+		}
+		if !e.checkRoom(msg.Room) {
+			attempt++
+			p.writeInline(errorMessage("bad_room", "room PIN does not match"))
+			continue
+		}
+		if !validPeerID(msg.PeerID) {
+			attempt++
+			p.writeInline(errorMessage("bad_peer_id", "peerId must be 1-64 characters of a-z, A-Z, 0-9, - or _"))
+			continue
+		}
+
+		p.id = msg.PeerID
+		p.name = cleanName(msg.Name)
+		p.kind = normalizeKind(msg.Kind)
+
+		if err := e.hub.add(p); err != nil {
+			attempt++
+			p.writeInline(errorMessage("peer_exists", "another device already uses that id"))
+			continue
+		}
+
+		_ = p.conn.SetReadDeadline(time.Time{})
+
+		self := p.info()
+		others := make([]peerInfo, 0, 8)
+		for _, other := range e.hub.infos() {
+			if other.ID != self.ID {
+				others = append(others, other)
+			}
+		}
+		p.sendJSON(outbound{Type: "welcome", Self: &self, Peers: others})
+
+		join, _ := json.Marshal(outbound{Type: "peer_join", Peer: &self})
+		e.hub.broadcast(p, join)
+		return nil
+	}
+	return errors.New("too many join attempts")
+}
+
+func (e *Engine) readLoop(p *peer) {
+	for {
+		msg, err := readMessage(p)
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				log.Printf("ws %s: %v", p.id, err)
+			}
+			return
+		}
+		if msg.Type == "" {
+			continue
+		}
+
+		switch msg.Type {
+		case "clipboard":
+			if len(msg.Text) == 0 {
+				continue
+			}
+			if len(msg.Text) > clipboardLimit {
+				p.sendJSON(errorMessage("too_large", "clipboard text exceeds 32 KiB"))
+				continue
+			}
+			b, _ := json.Marshal(outbound{
+				Type: "clipboard",
+				From: p.id,
+				Text: msg.Text,
+				At:   time.Now().UnixMilli(),
+			})
+			e.hub.broadcast(p, b)
+
+		case "signal":
+			if len(msg.Data) == 0 || len(msg.Data) > signalLimit {
+				p.sendJSON(errorMessage("bad_signal", "signal payload missing or larger than 64 KiB"))
+				continue
+			}
+			target := e.hub.get(msg.To)
+			if target == nil {
+				p.sendJSON(errorMessage("no_peer", "that device is no longer in the room"))
+				continue
+			}
+			b, _ := json.Marshal(outbound{Type: "signal", From: p.id, Data: msg.Data})
+			target.send(b)
+
+		case "ping":
+			p.sendJSON(outbound{Type: "pong", At: time.Now().UnixMilli()})
+		}
+	}
+}
+
+// checkRoom accepts either the PIN itself (typed by a person) or the room hash
+// (carried by a pairing link).
+func (e *Engine) checkRoom(room string) bool {
+	room = strings.TrimSpace(room)
+	if room == "" {
+		return false
+	}
+	if pin, err := security.NormalizePin(room); err == nil {
+		room = security.RoomHash(pin)
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(room)), []byte(e.cfg.RoomHash)) == 1
+}
+
+// isLocalRequest reports whether the request came from this machine, either
+// through loopback or through one of its own interface addresses.
+func isLocalRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, local := range lan.LocalIPv4s() {
+		if local.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
