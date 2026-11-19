@@ -1,15 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ArrowRightLeft,
   Clipboard,
   Laptop,
-  Lock,
+  Link2,
   Moon,
   Plus,
-  QrCode,
   Radio,
   Sun,
-  Unlock,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -20,58 +18,102 @@ import Telemetry from './components/Telemetry'
 import TransferCard from './components/TransferCard'
 import ClipboardBox from './components/ClipboardBox'
 import QrPairingModal from './components/QrPairingModal'
+import PinGate from './components/PinGate'
+import { useRoom } from './hooks/useRoom'
 
-const ROOM_PIN = '4829'
+function kindToType(kind: string): Device['type'] {
+  if (kind === 'mobile' || kind === 'browser' || kind === 'tv') return kind
+  return 'desktop'
+}
 
-const INITIAL_DEVICES: Device[] = [
-  { id: '1', name: 'This laptop', type: 'desktop', ip: '192.168.1.10', host: true },
-  { id: '2', name: 'Android', type: 'mobile', ip: '192.168.1.24', transport: 'P2P', latency: 3, receiving: 64 },
-  { id: '3', name: 'iPhone', type: 'browser', ip: '192.168.1.31', transport: 'browser', latency: 18 },
-  { id: '4', name: 'Smart TV', type: 'tv', ip: '192.168.1.42', transport: 'browser', latency: 24 },
-]
+// The engine reports loopback sockets as ::1 / 127.0.0.1; "localhost" reads
+// better on a device label and is equally true.
+function formatAddr(addr?: string): string | undefined {
+  return addr === '::1' || addr === '127.0.0.1' ? 'localhost' : addr
+}
+
+const notEnabled = () => toast.info('File transfer is not enabled in this build')
 
 export default function App() {
+  const room = useRoom()
   const [showQr, setShowQr] = useState(false)
   const [dark, setDark] = useState(false)
-  const [isLocked, setIsLocked] = useState(false)
-  const [selectedDevice, setSelectedDevice] = useState<Device | undefined>(INITIAL_DEVICES[1])
+  const [selectedId, setSelectedId] = useState<string>()
   const [mobileTab, setMobileTab] = useState<'radar' | 'devices' | 'transfer' | 'clipboard'>('radar')
 
-  const globalFileInputRef = useRef<HTMLInputElement>(null)
-  const pairingUrl = `${window.location.origin}/?pin=${ROOM_PIN}`
-
-  // Apply dark mode class to <html> for root styling and portal dialogs
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
   }, [dark])
 
-  const toggleLock = () => {
-    setIsLocked((prev) => {
-      const next = !prev
-      if (next) {
-        toast.info('Room locked — New connections blocked')
-      } else {
-        toast.success(`Room unlocked — PIN ${ROOM_PIN} active`)
-      }
-      return next
+  const devices: Device[] = []
+  if (room.self) {
+    devices.push({
+      id: room.self.id,
+      name: room.self.name,
+      type: kindToType(room.self.kind),
+      addr: formatAddr(room.self.addr),
+      transport: 'browser',
+      self: true,
     })
   }
 
-  const handleGlobalUpload = (files: FileList | null) => {
-    if (!files || files.length === 0) return
-    toast.success(`Staged ${files.length} file(s) for P2P delivery`)
+  const seen = new Set(devices.map((d) => d.id))
+  const others = [...room.peers, ...room.lanPeers]
+  // A guest device is not the engine's machine, so the host belongs on the
+  // radar. On the host itself it would just duplicate this browser.
+  if (!room.isLocal && room.host) others.push(room.host)
+
+  for (const peer of others) {
+    if (seen.has(peer.id)) continue
+    seen.add(peer.id)
+    const isHost = !room.isLocal && peer.id === room.host?.id
+    devices.push({
+      id: peer.id,
+      name: peer.name,
+      type: kindToType(peer.kind),
+      addr: formatAddr(peer.addr),
+      transport: isHost || peer.source === 'lan' ? 'P2P' : 'browser',
+      host: isHost,
+    })
+  }
+
+  const online = room.status === 'online'
+  // null means "connected": the pill then renders the PIN, which is shorter on
+  // mobile than the full sentence.
+  const statusText: string | null =
+    room.pinState === 'resolving'
+      ? 'Connecting…'
+      : room.pinState === 'required'
+      ? 'PIN required'
+      : room.pinState === 'unreachable'
+      ? 'Engine offline'
+      : room.status === 'online'
+      ? null
+      : room.status === 'reconnecting'
+      ? 'Reconnecting…'
+      : room.status === 'offline'
+      ? 'Engine offline'
+      : 'Connecting…'
+  const dotClass = online
+    ? 'bg-[var(--success)]'
+    : room.status === 'connecting' || room.status === 'reconnecting'
+    ? 'bg-[var(--accent)]'
+    : 'bg-[var(--destructive)]'
+
+  const pairingUrl = room.pin ? `${window.location.origin}/?pin=${room.pin}` : ''
+  const pair = () => (room.pin ? setShowQr(true) : toast.info('Join a room first'))
+
+  const select = (device: Device) => {
+    setSelectedId(device.id)
+    toast.info(`Selected ${device.name}${device.addr ? ` (${device.addr})` : ''}`)
+  }
+
+  if (room.pinState === 'required') {
+    return <PinGate hostName={room.host?.name} error={room.pinError} onSubmit={room.submitPin} />
   }
 
   return (
     <div className={`${dark ? 'dark' : ''} min-h-[100dvh] lg:h-screen w-screen bg-[var(--canvas)] text-[var(--primary)] transition-colors duration-200 overflow-x-hidden lg:overflow-hidden flex flex-col p-3 sm:p-3.5 lg:p-4.5`}>
-      <input
-        ref={globalFileInputRef}
-        type="file"
-        multiple
-        className="hidden"
-        onChange={(e) => handleGlobalUpload(e.target.files)}
-      />
-
       <div className="w-full h-full flex flex-col flex-1 min-h-0">
         {/* Top Header */}
         <header className="flex-shrink-0 mb-3 sm:mb-3.5 flex items-center justify-between gap-2 sm:gap-4 border-b border-[var(--border)] pb-3 sm:pb-3.5">
@@ -95,49 +137,46 @@ export default function App() {
                   v3.0 P2P
                 </span>
               </div>
-              <p className="hidden md:block text-[12px] text-[var(--secondary)]">Local network file transfer & clipboard</p>
+              <p className="hidden md:block text-[12px] text-[var(--secondary)]">Local network file transfer &amp; clipboard</p>
             </div>
           </div>
 
           {/* Header Action Controls */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 lg:gap-3 shrink-0">
             <TooltipProvider delayDuration={150}>
-              {/* Signature Room Pill */}
-              <button
-                type="button"
-                onClick={toggleLock}
-                title="Click to toggle room PIN lock"
-                className="group flex h-9 sm:h-10 items-center gap-2 sm:gap-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5 lg:px-6 shadow-xs hover:border-[var(--secondary)] transition-all cursor-pointer whitespace-nowrap"
+              {/* Room Status Pill */}
+              <div
+                title="Room status"
+                className="group flex h-9 sm:h-10 items-center gap-2 sm:gap-3 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5 lg:px-6 shadow-xs whitespace-nowrap"
               >
-                <span
-                  className={`size-2 sm:size-2.5 rounded-full shrink-0 transition-colors ${
-                    isLocked ? 'bg-[var(--destructive)]' : 'bg-[var(--success)]'
-                  }`}
-                />
+                <span className={`size-2 sm:size-2.5 rounded-full shrink-0 transition-colors ${dotClass}`} />
                 <span className="text-[12px] sm:text-[13px] font-medium text-[var(--secondary)]">
-                  {isLocked ? 'Locked' : <><span className="hidden sm:inline">Room open · </span>PIN {ROOM_PIN}</>}
+                  {statusText ??
+                    (room.pin ? (
+                      <>
+                        <span className="hidden sm:inline">Room open · </span>PIN {room.pin}
+                      </>
+                    ) : (
+                      'Room open'
+                    ))}
                 </span>
-                <span className="h-3 sm:h-3.5 w-px bg-[var(--border)] shrink-0" />
-                <span className="text-[12px] sm:text-[13px] font-semibold text-[var(--accent-text)] group-hover:underline flex items-center gap-1 sm:gap-1.5 shrink-0">
-                  {isLocked ? <Unlock className="size-3 sm:size-3.5" /> : <Lock className="size-3 sm:size-3.5" />}
-                  <span className="hidden sm:inline">{isLocked ? 'Unlock' : 'Lock'}</span>
-                </span>
-              </button>
+              </div>
 
               {/* Pair Device Button */}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
-                    onClick={() => setShowQr(true)}
-                    className="h-9 sm:h-10 rounded-[10px] sm:rounded-[12px] border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-5 lg:px-6 text-[13px] font-semibold text-[var(--primary)] hover:bg-[var(--raised)] shadow-xs transition-all cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-2 shrink-0"
+                    onClick={pair}
+                    disabled={!room.pin}
+                    className="h-9 sm:h-10 rounded-[10px] sm:rounded-[12px] border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-5 lg:px-6 text-[13px] font-semibold text-[var(--primary)] hover:bg-[var(--raised)] shadow-xs transition-all cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-2 shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
                     aria-label="Pair device"
                   >
-                    <QrCode className="size-4 text-[var(--accent)] sm:hidden" />
+                    <Link2 className="size-4 text-[var(--accent)] sm:hidden" />
                     <span className="hidden sm:inline">Pair device</span>
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>Pair device (QR / PIN)</TooltipContent>
+                <TooltipContent>Pair device (PIN / link)</TooltipContent>
               </Tooltip>
 
               {/* Theme Toggle Button */}
@@ -160,7 +199,7 @@ export default function App() {
                 <TooltipTrigger asChild>
                   <button
                     type="button"
-                    onClick={() => globalFileInputRef.current?.click()}
+                    onClick={notEnabled}
                     className="h-9 sm:h-10 gap-2 rounded-[10px] sm:rounded-[12px] bg-[var(--primary)] px-3 sm:px-5 lg:px-6 text-[13px] font-semibold text-[var(--canvas)] hover:bg-[var(--secondary)] shadow-xs transition-all cursor-pointer whitespace-nowrap inline-flex items-center justify-center shrink-0 min-w-0 sm:min-w-[136px]"
                     aria-label="Send files"
                   >
@@ -168,7 +207,7 @@ export default function App() {
                     <span className="hidden sm:inline">Send files</span>
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>Send files</TooltipContent>
+                <TooltipContent>Send files (not enabled in this build)</TooltipContent>
               </Tooltip>
             </TooltipProvider>
           </div>
@@ -227,43 +266,36 @@ export default function App() {
           {/* Column 1 (Left): Devices Rail (Full Vertical Height) */}
           <div className={`min-h-0 flex-col ${mobileTab === 'devices' ? 'flex flex-1' : 'hidden lg:flex'}`}>
             <DeviceRail
-              devices={INITIAL_DEVICES}
-              selectedId={selectedDevice?.id}
-              onSelectDevice={(d) => {
-                setSelectedDevice(d)
-                toast.info(`Selected ${d.name} (${d.ip})`)
-              }}
-              onPair={() => setShowQr(true)}
+              devices={devices}
+              selectedId={selectedId}
+              onSelectDevice={select}
+              onPair={pair}
             />
           </div>
 
           {/* Column 2 (Center): Radar Discovery + Telemetry */}
           <div className={`min-h-0 flex-col gap-3.5 ${mobileTab === 'radar' ? 'flex flex-1' : 'hidden lg:flex'}`}>
             {/* Enlarged Radar Card taking primary flexible space */}
-            <DeviceRadar
-              devices={INITIAL_DEVICES}
-              selectedId={selectedDevice?.id}
-              onSelectDevice={(d) => {
-                setSelectedDevice(d)
-                toast.info(`Selected ${d.name} (${d.ip})`)
-              }}
-            />
+            <DeviceRadar devices={devices} selectedId={selectedId} onSelectDevice={select} />
             {/* Telemetry Strip neatly anchored at the bottom of the center column */}
             <div className="flex-shrink-0">
-              <Telemetry />
+              <Telemetry peers={devices.length} rttMs={room.rttMs} roomHash={room.roomHash} />
             </div>
           </div>
 
           {/* Column 3 (Right): Active Transfer + Universal Clipboard */}
           <div className={`min-h-0 flex-col gap-3.5 ${(mobileTab === 'transfer' || mobileTab === 'clipboard') ? 'flex flex-1' : 'hidden lg:flex'}`}>
             <div className={`flex-shrink-0 ${mobileTab === 'clipboard' ? 'hidden lg:block' : 'block'}`}>
-              <TransferCard
-                onPickFiles={() => globalFileInputRef.current?.click()}
-              />
+              <TransferCard />
             </div>
             {/* ClipboardBox */}
             <div className={`flex-1 min-h-0 flex flex-col ${mobileTab === 'transfer' ? 'hidden lg:flex' : 'flex'}`}>
-              <ClipboardBox />
+              <ClipboardBox
+                clips={room.clips}
+                connected={online}
+                onSend={room.sendClipboard}
+                onDismiss={room.dismissClip}
+              />
             </div>
           </div>
         </div>
@@ -271,25 +303,20 @@ export default function App() {
         {/* Minimalist Micro Footer */}
         <footer className="flex-shrink-0 mt-2.5 pt-2 flex flex-col sm:flex-row items-center justify-between gap-2 border-t border-[var(--border)] text-[11px] font-mono text-[var(--muted)]">
           <div className="flex items-center gap-2">
-            <span className="size-2 rounded-full bg-[var(--success)]" />
-            <span>Zero-cloud · DTLS 1.3 encrypted P2P channels</span>
+            <span className={`size-2 rounded-full ${dotClass}`} />
+            <span>{online ? 'Zero-cloud · local room connected' : 'Zero-cloud · no cloud relay'}</span>
           </div>
           <span>Wi-Fi Multicast 239.255.77.77:53318</span>
         </footer>
       </div>
 
-      {/* QR Pairing Modal */}
-      {showQr && (
-        <QrPairingModal
-          url={pairingUrl}
-          pin={ROOM_PIN}
-          onClose={() => setShowQr(false)}
-        />
+      {/* Pairing Modal */}
+      {showQr && room.pin && (
+        <QrPairingModal url={pairingUrl} pin={room.pin} onClose={() => setShowQr(false)} />
       )}
 
       {/* Toast Notifier */}
       <Toaster position="bottom-right" richColors />
     </div>
   )
-
 }

@@ -5,11 +5,12 @@ export interface Device {
   id: string
   name: string
   type: 'desktop' | 'mobile' | 'browser' | 'tv'
-  ip: string
+  addr?: string
+  transport: 'P2P' | 'browser'
+  // The browser this page is running in: always the center anchor.
+  self?: boolean
+  // The machine running the engine, shown only to devices that are not it.
   host?: boolean
-  transport?: 'P2P' | 'browser'
-  latency?: number
-  receiving?: number
 }
 
 const ICONS: Record<Device['type'], string> = {
@@ -18,6 +19,20 @@ const ICONS: Record<Device['type'], string> = {
   browser: 'M2 3h16v12H2z M2 7h16',
   tv: 'M2 3h16v10H2z M7 17h6 M10 13v4',
 }
+
+// Eight slots on the three discs. More peers than slots wrap and overlap, which
+// is acceptable: a home LAN rooms far fewer devices than that.
+// shortcut: fixed slots, move to a computed spiral if rooms grow past 8 peers.
+const SLOTS = [
+  { x: 110, y: -105 },
+  { x: -140, y: 105 },
+  { x: 140, y: 110 },
+  { x: -130, y: -115 },
+  { x: 0, y: 155 },
+  { x: 0, y: -160 },
+  { x: 165, y: 0 },
+  { x: -165, y: 0 },
+]
 
 export default function DeviceRadar({
   devices,
@@ -30,30 +45,16 @@ export default function DeviceRadar({
 }) {
   const [filter, setFilter] = useState<'all' | 'direct' | 'browser'>('all')
 
-  const host = devices.find((d) => d.host) || devices[0]
-  const allPeers = devices.filter((d) => !d.host)
-
-  // Filter peers
-  const filteredPeers = allPeers.filter((p) => {
+  const you = devices.find((d) => d.self)
+  const peers = devices.filter((d) => !d.self)
+  const filteredPeers = peers.filter((p) => {
     if (filter === 'direct') return p.transport === 'P2P'
     if (filter === 'browser') return p.transport === 'browser'
     return true
   })
 
-  // Balanced radial tracks fitting the viewport without clipping
-  // Radii: Inner: 90px (dia 180), Mid: 150px (dia 300), Outer: 210px (dia 420)
-  const coordsMap: Record<string, { x: number; y: number }> = {
-    '2': { x: 110, y: -105 }, // Android (upper right, on mid disc ~150px)
-    '3': { x: -140, y: 105 },  // iPhone (lower left, on outer disc ~175px)
-    '4': { x: 140, y: 110 },   // Smart TV (lower right, on outer disc ~175px)
-  }
-
-  const activePeer = allPeers.find((p) => p.receiving)
-  const activeCoord = activePeer ? coordsMap[activePeer.id] || { x: 110, y: -105 } : null
-
-  // Counts for connection filter pills
-  const directCount = devices.filter((d) => d.transport === 'P2P' || d.host).length
-  const browserCount = devices.filter((d) => d.transport === 'browser').length
+  const directCount = peers.filter((p) => p.transport === 'P2P').length
+  const browserCount = peers.filter((p) => p.transport === 'browser').length
 
   return (
     <Card className="relative flex flex-col flex-1 min-h-[440px] rounded-[16px] border-[var(--border)] bg-[var(--surface)] p-5 shadow-sm overflow-hidden">
@@ -65,10 +66,18 @@ export default function DeviceRadar({
         </div>
         <div className="flex items-center gap-2">
           <span className="flex h-2 w-2 relative">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--success)] opacity-75" />
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-[var(--success)]" />
+            {you && (
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--success)] opacity-75" />
+            )}
+            <span
+              className={`relative inline-flex rounded-full h-2 w-2 ${
+                you ? 'bg-[var(--success)]' : 'bg-[var(--border-strong)]'
+              }`}
+            />
           </span>
-          <span className="font-mono text-[11px] text-[var(--muted)]">UDP Multicast active</span>
+          <span className="font-mono text-[11px] text-[var(--muted)]">
+            {you ? 'Room connected' : 'Engine offline'}
+          </span>
         </div>
       </div>
 
@@ -83,7 +92,7 @@ export default function DeviceRadar({
               : 'border border-[var(--border)] bg-[var(--surface)] text-[var(--secondary)] hover:bg-[var(--raised)]'
           }`}
         >
-          All {devices.length}
+          All {peers.length}
         </button>
         <button
           onClick={() => setFilter('direct')}
@@ -107,7 +116,7 @@ export default function DeviceRadar({
         </button>
       </div>
 
-      {/* Balanced Radar Canvas with 3 Concentric Discs & Stream Arc (Responsive Scale on Mobile) */}
+      {/* Balanced Radar Canvas with 3 Concentric Discs (Responsive Scale on Mobile) */}
       <div className="relative flex-1 flex items-center justify-center my-auto overflow-hidden min-h-[320px] sm:min-h-[400px]">
         <div className="relative w-[420px] h-[420px] flex items-center justify-center scale-[0.74] xs:scale-[0.82] sm:scale-90 md:scale-95 lg:scale-100 origin-center transition-transform">
         {/* Outer Disc: 420px (radius 210) */}
@@ -140,32 +149,7 @@ export default function DeviceRadar({
           }}
         />
 
-        {/* Animated Data Stream Arc */}
-        {activeCoord && filter !== 'browser' && (
-          <svg
-            className="pointer-events-none absolute inset-0 h-full w-full"
-            viewBox="-250 -200 500 400"
-            aria-hidden="true"
-          >
-            {/* Guide Arc */}
-            <path
-              d={`M0 0 Q${activeCoord.x * 0.4} ${activeCoord.y * 0.8} ${activeCoord.x} ${activeCoord.y}`}
-              fill="none"
-              stroke="var(--border)"
-              strokeWidth="1.5"
-            />
-            {/* Animated Stream Path */}
-            <path
-              d={`M0 0 Q${activeCoord.x * 0.4} ${activeCoord.y * 0.8} ${activeCoord.x} ${activeCoord.y}`}
-              fill="none"
-              stroke="var(--accent)"
-              strokeWidth="2"
-              className="animate-stream"
-            />
-          </svg>
-        )}
-
-        {/* Host Laptop (Center Anchor at 0, 0) */}
+        {/* This Browser (Center Anchor at 0, 0) */}
         <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-10">
           <div className="flex h-[72px] w-[72px] items-center justify-center rounded-[20px] border border-[var(--border)] bg-[var(--raised)] shadow-sm hover:border-[var(--accent)] transition-all cursor-pointer">
             <svg
@@ -177,7 +161,7 @@ export default function DeviceRadar({
               className="text-[var(--primary)]"
             >
               <path
-                d={ICONS.desktop}
+                d={ICONS[you?.type ?? 'desktop']}
                 stroke="currentColor"
                 strokeWidth="1.5"
                 strokeLinecap="round"
@@ -186,46 +170,35 @@ export default function DeviceRadar({
             </svg>
           </div>
           <span className="mt-2 text-[12px] font-semibold text-[var(--primary)]">
-            {host?.name}
+            {you?.name ?? 'This device'}
           </span>
           <span className="font-mono text-[11px] text-[var(--muted)]">
-            {host?.ip} · host
+            {you ? `${you.addr ?? 'local'} · you` : 'connecting…'}
           </span>
         </div>
 
         {/* Peer Device Chips */}
         {filteredPeers.map((peer) => {
-          const pos = coordsMap[peer.id] || { x: 100, y: 100 }
-          const isActive = !!peer.receiving
+          const pos = SLOTS[peers.findIndex((p) => p.id === peer.id) % SLOTS.length] ?? SLOTS[0]
           const isSelected = selectedId === peer.id
-
-          const leftOffset = `calc(50% + ${pos.x}px)`
-          const topOffset = `calc(50% + ${pos.y}px)`
 
           return (
             <div
               key={peer.id}
               onClick={() => onSelectDevice?.(peer)}
               className="absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center z-10 cursor-pointer group"
-              style={{ left: leftOffset, top: topOffset }}
+              style={{ left: `calc(50% + ${pos.x}px)`, top: `calc(50% + ${pos.y}px)` }}
             >
               <div className="relative">
-                {/* Active Transfer Ring with soft radar pulse */}
-                {isActive && (
-                  <span className="absolute -inset-1.5 rounded-full border-[1.5px] border-[var(--accent)] animate-radar-pulse" />
-                )}
-
                 {/* Selected Ring */}
-                {isSelected && !isActive && (
+                {isSelected && (
                   <span className="absolute -inset-1 rounded-full border border-[var(--primary)]" />
                 )}
 
                 {/* Device 48px Chip */}
                 <div
                   className={`relative flex h-[48px] w-[48px] items-center justify-center rounded-full border transition-all shadow-sm ${
-                    isActive
-                      ? 'border-[var(--accent)] bg-[var(--surface)] text-[var(--accent)] shadow-md'
-                      : isSelected
+                    isSelected
                       ? 'border-[var(--primary)] bg-[var(--raised)] text-[var(--primary)]'
                       : 'border-[var(--border)] bg-[var(--surface)] text-[var(--secondary)] group-hover:border-[var(--secondary)] group-hover:scale-105'
                   }`}
@@ -253,14 +226,8 @@ export default function DeviceRadar({
               <span className="mt-1.5 text-[12px] font-semibold text-[var(--primary)] transition-colors group-hover:text-[var(--accent)] whitespace-nowrap">
                 {peer.name}
               </span>
-              <span
-                className={`font-mono text-[11px] whitespace-nowrap ${
-                  isActive ? 'text-[var(--accent-text)] font-semibold' : 'text-[var(--muted)]'
-                }`}
-              >
-                {isActive
-                  ? `Receiving · ${peer.receiving}%`
-                  : `${peer.transport} · ${peer.latency} ms`}
+              <span className="font-mono text-[11px] text-[var(--muted)] whitespace-nowrap">
+                {peer.addr ? `${peer.addr} · ${peer.transport}` : peer.host ? 'room host' : peer.transport}
               </span>
             </div>
           )
@@ -270,8 +237,12 @@ export default function DeviceRadar({
 
       {/* Radar Dial Legend / Micro-indicator */}
       <div className="mt-auto pt-2 flex items-center justify-between text-[10px] sm:text-[11px] text-[var(--muted)] border-t border-[var(--border)] z-20 gap-2">
-        <span className="truncate">Tracks: 90px · 150px · 210px</span>
-        <span className="hidden sm:inline shrink-0">Click any node to inspect peer</span>
+        <span className="truncate">
+          {peers.length === 0 ? 'No peers yet · share the pairing link' : 'Tracks: 90px · 150px · 210px'}
+        </span>
+        <span className="hidden sm:inline shrink-0">
+          {peers.length > 0 ? 'Click any node to inspect peer' : 'Pair a device from the left rail'}
+        </span>
       </div>
     </Card>
   )

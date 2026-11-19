@@ -1,0 +1,239 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import { fetchPeers, fetchRoomPin, type PeerInfo } from '@/lib/api'
+import {
+  RoomSocket,
+  clipBytes,
+  isPin,
+  readPinFromUrl,
+  roomHash,
+  thisDevice,
+  CLIP_BYTES,
+  type Clip,
+  type ConnStatus,
+} from '@/lib/room'
+
+// 'required' means the engine answered 403: this device must be given the PIN.
+// 'unreachable' means no engine answered; the dashboard stays visible rather
+// than blocking the user behind a gate that cannot succeed.
+export type PinState = 'resolving' | 'ready' | 'required' | 'unreachable'
+
+const MAX_CLIPS = 50
+const PEERS_POLL = 5_000
+const LOOKUP_RETRY = 5_000
+
+export function useRoom() {
+  const [pinState, setPinState] = useState<PinState>('resolving')
+  const [pin, setPin] = useState<string | null>(null)
+  const [pinError, setPinError] = useState<string | null>(null)
+  const [status, setStatus] = useState<ConnStatus>('connecting')
+  const [self, setSelf] = useState<PeerInfo | null>(null)
+  const [peers, setPeers] = useState<PeerInfo[]>([])
+  const [lanPeers, setLanPeers] = useState<PeerInfo[]>([])
+  const [host, setHost] = useState<PeerInfo | null>(null)
+  const [isLocal, setIsLocal] = useState(false)
+  const [rttMs, setRttMs] = useState<number | null>(null)
+  const [clips, setClips] = useState<Clip[]>([])
+  const [hash, setHash] = useState<string | null>(null)
+
+  const [identity] = useState(thisDevice)
+  const socketRef = useRef<RoomSocket | null>(null)
+  const nameRef = useRef(new Map<string, string>())
+  const clipSeq = useRef(0)
+
+  // Resolve the room: ?pin= from a pairing link, else ask the engine (host
+  // only). Remote devices without either land on the PIN gate.
+  useEffect(() => {
+    let cancelled = false
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const urlPin = readPinFromUrl()
+
+    const resolve = async () => {
+      try {
+        const localPin = await fetchRoomPin()
+        if (cancelled) return
+        setIsLocal(localPin !== null)
+        if (urlPin) {
+          setPin(urlPin)
+          setPinState('ready')
+        } else if (localPin) {
+          setPin(localPin)
+          setPinState('ready')
+        } else {
+          setPinState('required')
+        }
+      } catch {
+        if (cancelled) return
+        if (urlPin) {
+          setPin(urlPin)
+          setPinState('ready')
+          return
+        }
+        setPinState('unreachable')
+        retry = setTimeout(resolve, LOOKUP_RETRY)
+      }
+    }
+
+    void resolve()
+    return () => {
+      cancelled = true
+      if (retry !== undefined) clearTimeout(retry)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!pin) {
+      setHash(null)
+      return
+    }
+    let cancelled = false
+    void roomHash(pin).then((value) => {
+      if (!cancelled) setHash(value)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [pin])
+
+  // Discovery and the engine's own identity come from HTTP; live browser peers
+  // come from the socket. Both are needed, so they live in separate lists.
+  useEffect(() => {
+    let cancelled = false
+    const load = async () => {
+      try {
+        const res = await fetchPeers()
+        if (cancelled) return
+        setHost(res.self)
+        setLanPeers(res.peers.filter((p) => p.source === 'lan'))
+      } catch {
+        // Engine down: keep the last known list, the socket status says why.
+      }
+    }
+    void load()
+    const timer = setInterval(load, PEERS_POLL)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [])
+
+  useEffect(() => {
+    const map = new Map<string, string>()
+    if (self) map.set(self.id, self.name)
+    for (const peer of peers) map.set(peer.id, peer.name)
+    nameRef.current = map
+  }, [self, peers])
+
+  const handleClipboard = useCallback((msg: { from: string; text: string; at: number }) => {
+    clipSeq.current += 1
+    const clip: Clip = {
+      id: `${msg.at}-${msg.from}-${clipSeq.current}`,
+      text: msg.text,
+      device: nameRef.current.get(msg.from) ?? 'Peer',
+      at: msg.at,
+      self: false,
+    }
+    setClips((prev) => [clip, ...prev].slice(0, MAX_CLIPS))
+  }, [])
+
+  const handleProtocolError = useCallback((code: string, message: string) => {
+    if (code === 'bad_room') {
+      setPin(null)
+      setPinState('required')
+      setPinError('That PIN does not match this room.')
+      setStatus('offline')
+      setSelf(null)
+      setPeers([])
+      return
+    }
+    toast.error(`Room error: ${message}`)
+  }, [])
+
+  useEffect(() => {
+    if (pinState !== 'ready' || !pin) return
+
+    const socket = new RoomSocket(pin, identity, {
+      onStatus: (next) => {
+        setStatus(next)
+        if (next !== 'online') setRttMs(null)
+      },
+      onWelcome: (me, others) => {
+        setSelf(me)
+        setPeers(others)
+      },
+      onPeerJoin: (peer) => {
+        setPeers((prev) => [...prev.filter((p) => p.id !== peer.id), peer])
+      },
+      onPeerLeave: (peer) => {
+        setPeers((prev) => prev.filter((p) => p.id !== peer.id))
+      },
+      onClipboard: handleClipboard,
+      onRtt: setRttMs,
+      onProtocolError: handleProtocolError,
+    })
+
+    socketRef.current = socket
+    socket.start()
+
+    return () => {
+      socket.stop()
+      if (socketRef.current === socket) socketRef.current = null
+    }
+  }, [pin, pinState, identity, handleClipboard, handleProtocolError])
+
+  const submitPin = useCallback((value: string) => {
+    const clean = value.trim()
+    if (!isPin(clean)) {
+      setPinError('The PIN is 4 to 8 digits.')
+      return false
+    }
+    setPinError(null)
+    setStatus('connecting')
+    setPin(clean)
+    setPinState('ready')
+    return true
+  }, [])
+
+  const sendClipboard = useCallback(
+    (text: string): string | null => {
+      const trimmed = text.trim()
+      if (!trimmed) return 'Nothing to send.'
+      if (clipBytes(trimmed) > CLIP_BYTES) return 'Clips are limited to 32 KiB.'
+      if (!socketRef.current?.sendClipboard(trimmed)) return 'Not connected to the room.'
+
+      clipSeq.current += 1
+      const clip: Clip = {
+        id: `self-${Date.now()}-${clipSeq.current}`,
+        text: trimmed,
+        device: self?.name ?? 'This device',
+        at: Date.now(),
+        self: true,
+      }
+      setClips((prev) => [clip, ...prev].slice(0, MAX_CLIPS))
+      return null
+    },
+    [self],
+  )
+
+  const dismissClip = useCallback((id: string) => {
+    setClips((prev) => prev.filter((clip) => clip.id !== id))
+  }, [])
+
+  return {
+    pinState,
+    pin,
+    pinError,
+    status,
+    self,
+    peers,
+    lanPeers,
+    host,
+    isLocal,
+    rttMs,
+    roomHash: hash,
+    clips,
+    submitPin,
+    sendClipboard,
+    dismissClip,
+  }
+}

@@ -1,29 +1,40 @@
 import { Activity, ShieldCheck, Zap } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
 
-export default function Telemetry() {
+const hashLabel = (hash: string | null) =>
+  hash ? `${hash.slice(0, 4).toUpperCase()}…${hash.slice(-4).toUpperCase()}` : '—'
+
+export default function Telemetry({
+  peers,
+  rttMs,
+  roomHash,
+}: {
+  peers: number
+  rttMs: number | null
+  roomHash: string | null
+}) {
   const stats = [
     {
-      label: 'Throughput',
-      value: '68.4',
-      unit: 'MB/s',
-      context: 'Direct WebRTC DataChannel',
+      label: 'Latency',
+      value: rttMs === null ? '—' : String(rttMs),
+      unit: rttMs === null ? '' : 'ms',
+      context: 'WebSocket round-trip',
       icon: Zap,
       accent: true,
     },
     {
-      label: 'Chunks Processed',
-      value: '14,820',
+      label: 'In room',
+      value: String(peers),
       unit: '',
-      context: '64 KB binary blocks',
+      context: 'Devices on this engine',
       icon: Activity,
       accent: false,
     },
     {
-      label: 'Room Hash (TLS)',
-      value: 'A94A…BBD3',
+      label: 'Room Hash',
+      value: hashLabel(roomHash),
       unit: '',
-      context: 'SHA-256 Room Isolation',
+      context: 'SHA-256 room isolation',
       icon: ShieldCheck,
       accent: false,
     },
