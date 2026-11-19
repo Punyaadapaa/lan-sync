@@ -10,3 +10,8 @@ core-engine/lansync
 *.log
 .DS_Store
 Thumbs.db
+
+# Backup and dev-only files
+web-client/.bak-shadcn/
+web-client/scripts/
+ide.md

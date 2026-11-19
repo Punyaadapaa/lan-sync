@@ -9,6 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { copyText } from '@/lib/utils'
 
 export default function QrPairingModal({
   url,
@@ -21,8 +22,11 @@ export default function QrPairingModal({
 }) {
   const [copied, setCopied] = useState(false)
 
-  const copyUrl = () => {
-    void navigator.clipboard.writeText(url)
+  const copyUrl = async () => {
+    if (!(await copyText(url))) {
+      toast.error('Could not copy the link. Select it and copy manually.')
+      return
+    }
     setCopied(true)
     toast.success('Pairing link copied to clipboard')
     setTimeout(() => setCopied(false), 2000)
@@ -44,7 +48,6 @@ export default function QrPairingModal({
           </DialogDescription>
         </DialogHeader>
 
-        {/* Room PIN Display in Monospace Boxes */}
         <div className="space-y-1.5 mt-2">
           <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
             <span>Room PIN</span>
@@ -62,7 +65,6 @@ export default function QrPairingModal({
           </div>
         </div>
 
-        {/* Pairing URL Bar */}
         <div className="flex items-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--canvas)] p-1.5 pl-3">
           <span className="truncate font-mono text-[11px] text-[var(--secondary)]">{url}</span>
         </div>

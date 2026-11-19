@@ -1,10 +1,13 @@
 import { Sha256 } from './sha256'
 
 export const CHUNK_SIZE = 64 * 1024
-// Keep at most this much queued in the DataChannel before waiting for the wire.
+// Max bytes queued in the DataChannel before we wait for the buffer to drain.
 const HIGH_WATER = 8 * CHUNK_SIZE
 const CONNECT_TIMEOUT = 15_000
 const ACK_TIMEOUT = 30_000
+// No bytes moved for this long means the peer closed without a clean close event.
+const STALL_TIMEOUT = 20_000
+const STALL_CHECK = 3_000
 const DONE_LIMIT = 20
 const EMIT_GAP = 80
 
@@ -43,7 +46,7 @@ export function transferPercent(t: Transfer): number {
   return t.size === 0 ? (t.state === 'verified' ? 100 : 0) : Math.min(100, Math.round((t.bytes / t.size) * 100))
 }
 
-// Signaling rides the room socket; the server only relays it to one peer.
+// Signaling goes through the room socket; server relays it to the target peer only.
 export interface SignalPayload {
   k: 'offer' | 'answer' | 'ice'
   conn: string
@@ -88,13 +91,15 @@ interface InLink {
 
 const message = (err: unknown) => (err instanceof Error ? err.message : 'unknown error')
 
-// One RTCPeerConnection per direction, keyed by conn id. Only the sender offers,
-// so two devices sending to each other never glare. One file at a time per
-// channel keeps frames unambiguous: JSON strings are control, binaries are data.
+// One RTCPeerConnection per direction, keyed by conn id.
+// Only the sender offers, so two devices sending to each other never conflict.
+// One file at a time per channel: JSON = control, binary = data.
 export class TransferManager {
   private readonly transfers = new Map<string, Transfer>()
   private order: string[] = []
   private readonly starts = new Map<string, number>()
+  // Timestamp of the last byte moved; used by the stall watchdog.
+  private readonly moved = new Map<string, number>()
   private readonly acks = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly names = new Map<string, string>()
   private readonly out = new Map<string, OutLink>()
@@ -107,8 +112,11 @@ export class TransferManager {
   private running = true
   private lastEmit = 0
   private emitTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly watchdog: ReturnType<typeof setInterval>
 
-  constructor(private readonly handlers: Handlers) {}
+  constructor(private readonly handlers: Handlers) {
+    this.watchdog = setInterval(() => this.checkStalls(), STALL_CHECK)
+  }
 
   setPeers(peers: { id: string; name: string }[]) {
     this.names.clear()
@@ -184,6 +192,7 @@ export class TransferManager {
 
   stop() {
     this.running = false
+    clearInterval(this.watchdog)
     if (this.emitTimer !== undefined) clearTimeout(this.emitTimer)
     for (const timer of this.acks.values()) clearTimeout(timer)
     this.acks.clear()
@@ -291,11 +300,12 @@ export class TransferManager {
 
   private async sendOne(link: OutLink, job: Job) {
     const t = this.transfers.get(job.id)
-    if (!t || t.state === 'canceled') return
+    if (!t || !isActive(t.state)) return
     const channel = link.channel
 
     t.state = 'sending'
     this.starts.set(t.id, Date.now())
+    this.moved.set(t.id, Date.now())
     this.emit(true)
     this.post(channel, { k: 'file', id: t.id, name: t.name, size: t.size })
 
@@ -320,6 +330,7 @@ export class TransferManager {
       this.chunksSent += 1
       t.bytes = offset
       t.speed = this.rate(t)
+      this.moved.set(t.id, Date.now())
       this.emit()
     }
 
@@ -347,7 +358,7 @@ export class TransferManager {
   }
 
   private halted(t: Transfer): boolean {
-    return !this.running || t.state === 'canceled'
+    return !this.running || !isActive(t.state)
   }
 
   private handleControl(peerId: string, raw: string) {
@@ -486,6 +497,7 @@ export class TransferManager {
     if (t) {
       t.bytes += data.byteLength
       t.speed = this.rate(t)
+      this.moved.set(t.id, Date.now())
       this.emit()
     }
   }
@@ -507,6 +519,7 @@ export class TransferManager {
     this.transfers.set(t.id, t)
     this.order.push(t.id)
     this.starts.set(t.id, Date.now())
+    this.moved.set(t.id, Date.now())
     link.current = { id: t.id, hash: new Sha256(), parts: [] }
     this.emit(true)
   }
@@ -521,10 +534,9 @@ export class TransferManager {
     t.speed = 0
     this.emit(true)
 
-    // shortcut: hashing runs on the main thread; a multi-GB file freezes the
-    // page while it digests, move this to a Worker if that becomes a problem.
+    // shortcut: SHA-256 runs on the main thread; large files will freeze the page. Move to a Worker if needed.
     t.hash = current.hash.digest()
-    // Always octet-stream: a peer's declared type must never make a blob URL render.
+    // Force octet-stream so a peer's declared MIME type can never cause the blob URL to render in the browser.
     const blob = new Blob(current.parts, { type: 'application/octet-stream' })
     current.parts.length = 0
     t.url = URL.createObjectURL(blob)
@@ -605,6 +617,7 @@ export class TransferManager {
     if (t.url) URL.revokeObjectURL(t.url)
     this.transfers.delete(id)
     this.starts.delete(id)
+    this.moved.delete(id)
     this.order = this.order.filter((item) => item !== id)
   }
 
@@ -621,6 +634,17 @@ export class TransferManager {
     }
   }
 
+  private checkStalls() {
+    if (!this.running) return
+    const now = Date.now()
+    for (const t of this.transfers.values()) {
+      if (t.state !== 'sending' && t.state !== 'receiving') continue
+      if (now - (this.moved.get(t.id) ?? t.at) > STALL_TIMEOUT) {
+        this.settle(t, 'failed', 'The transfer stalled.')
+      }
+    }
+  }
+
   private rate(t: Transfer): number {
     const started = this.starts.get(t.id)
     if (!started) return 0
@@ -632,7 +656,7 @@ export class TransferManager {
     try {
       channel.send(JSON.stringify(data))
     } catch {
-      // channel raced its close; the close handler settles the transfer
+      // channel closed before send; the close handler will settle the transfer
     }
   }
 

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Check, Clipboard, Copy, Laptop, Send, Smartphone, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -6,9 +6,10 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import type { Clip } from '@/lib/room'
+import { copyText } from '@/lib/utils'
 
-function formatAge(at: number) {
-  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000))
+function formatAge(at: number, now: number) {
+  const seconds = Math.max(0, Math.round((now - at) / 1000))
   if (seconds < 10) return 'just now'
   if (seconds < 60) return `${seconds}s ago`
   if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`
@@ -28,6 +29,14 @@ export default function ClipboardBox({
 }) {
   const [draft, setDraft] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [now, setNow] = useState(() => Date.now())
+
+  // Tick every 30s so relative timestamps (e.g. "2 min ago") stay accurate.
+  useEffect(() => {
+    if (!clips.length) return
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    return () => clearInterval(timer)
+  }, [clips.length])
 
   const send = () => {
     const content = draft.trim()
@@ -41,8 +50,11 @@ export default function ClipboardBox({
     toast.success('Broadcast to the room')
   }
 
-  const copy = (id: string, content: string) => {
-    void navigator.clipboard.writeText(content)
+  const copy = async (id: string, content: string) => {
+    if (!(await copyText(content))) {
+      toast.error('Could not copy. Select the text and copy manually.')
+      return
+    }
     setCopiedId(id)
     toast.success('Copied to system clipboard')
     setTimeout(() => setCopiedId(null), 1500)
@@ -80,7 +92,6 @@ export default function ClipboardBox({
       </CardHeader>
 
       <CardContent className="flex flex-col flex-1 min-h-0 p-5 pt-0 space-y-3 overflow-hidden">
-        {/* Input Composer */}
         <form
           className="relative flex items-center gap-2 flex-shrink-0"
           onSubmit={(e) => {
@@ -118,7 +129,6 @@ export default function ClipboardBox({
           </Button>
         </form>
 
-        {/* Clipboard Sync List (Fills height down to the bottom) */}
         <ul className="space-y-1.5 flex-1 min-h-0 overflow-y-auto pr-1">
           {clips.length === 0 && (
             <li className="flex h-full flex-col items-center justify-center rounded-[10px] border border-dashed border-[var(--border)] p-4 text-center">
@@ -145,7 +155,7 @@ export default function ClipboardBox({
                     {item.device}
                   </span>
                   <span>·</span>
-                  <span title={new Date(item.at).toLocaleTimeString()}>{formatAge(item.at)}</span>
+                  <span title={new Date(item.at).toLocaleTimeString()}>{formatAge(item.at, now)}</span>
                 </div>
               </div>
 
@@ -180,7 +190,6 @@ export default function ClipboardBox({
           ))}
         </ul>
 
-        {/* Card Footer matching bottom baseline */}
         <div className="flex items-center justify-between text-[11px] text-[var(--muted)] pt-3 border-t border-[var(--border)] font-mono flex-shrink-0 mt-auto">
           <span>Synced over WebSocket</span>
           <span>Zero cloud relay</span>
