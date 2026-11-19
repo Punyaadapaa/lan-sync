@@ -1,22 +1,28 @@
-import { ArrowRightLeft, Clock, Laptop, Link2, Smartphone, Tv } from 'lucide-react'
+import { ArrowDownLeft, ArrowRightLeft, ArrowUpRight, Check, Clock, Laptop, Link2, Smartphone, Tv } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Separator } from '@/components/ui/separator'
+import { formatBytes } from '@/lib/format'
+import { isActive, transferPercent, type Transfer } from '@/lib/transfer'
 import type { Device } from './DeviceRadar'
 
 export default function DeviceRail({
   devices,
+  transfers,
   selectedId,
   onSelectDevice,
   onPair,
 }: {
   devices: Device[]
+  transfers: Transfer[]
   selectedId?: string
   onSelectDevice?: (device: Device) => void
   onPair: () => void
 }) {
   const you = devices.find((d) => d.self)
   const peers = devices.filter((d) => !d.self)
+  const active = transfers.find((t) => isActive(t.state))
+  const recent = transfers.filter((t) => !isActive(t.state)).reverse().slice(0, 3)
 
   const getDeviceIcon = (type: Device['type']) => {
     switch (type) {
@@ -53,6 +59,7 @@ export default function DeviceRail({
         <ul className="space-y-1.5">
           {peers.map((p) => {
             const isSelected = selectedId === p.id
+            const live = active && active.peerId === p.id ? active : undefined
 
             return (
               <li
@@ -83,7 +90,13 @@ export default function DeviceRail({
                   </div>
                 </div>
 
-                <span className="h-1.5 w-1.5 rounded-full bg-[var(--border-strong)] shrink-0 ml-2" />
+                {live ? (
+                  <span className="shrink-0 ml-2 font-mono text-[11px] font-medium text-[var(--accent-text)]">
+                    {transferPercent(live)}%
+                  </span>
+                ) : (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--border-strong)] shrink-0 ml-2" />
+                )}
               </li>
             )
           })}
@@ -140,10 +153,58 @@ export default function DeviceRail({
             <Clock className="size-3 text-[var(--muted)]" />
           </div>
 
-          <div className="flex-1 mt-1 flex flex-col items-center justify-center rounded-[10px] border border-dashed border-[var(--border)] p-4 text-center">
-            <ArrowRightLeft className="size-4 text-[var(--muted)]" />
-            <p className="mt-2 text-[12px] font-medium text-[var(--secondary)]">No transfers yet</p>
-            <p className="mt-0.5 text-[11px] text-[var(--muted)]">Files you send will appear here.</p>
+          <div className="flex-1 mt-1 flex flex-col min-h-0 rounded-[10px] border border-dashed border-[var(--border)] p-2 text-left">
+            {active && (
+              <div className="rounded-[8px] px-2 py-1.5">
+                <div className="flex items-center gap-2">
+                  {active.direction === 'send' ? (
+                    <ArrowUpRight className="size-3.5 shrink-0 text-[var(--accent)]" />
+                  ) : (
+                    <ArrowDownLeft className="size-3.5 shrink-0 text-[var(--accent)]" />
+                  )}
+                  <p className="min-w-0 flex-1 truncate text-[12px] font-medium text-[var(--primary)]">{active.name}</p>
+                  <span className="shrink-0 font-mono text-[11px] text-[var(--accent-text)]">
+                    {transferPercent(active)}%
+                  </span>
+                </div>
+                <div className="mt-1.5 h-1 w-full overflow-hidden rounded-[2px] bg-[var(--track)]">
+                  <div
+                    className="h-full rounded-[2px] bg-[var(--accent)]"
+                    style={{ width: `${transferPercent(active)}%` }}
+                  />
+                </div>
+                <p className="mt-1 truncate font-mono text-[10px] text-[var(--muted)]">
+                  {active.direction === 'send' ? `to ${active.peerName}` : `from ${active.peerName}`} ·{' '}
+                  {formatBytes(active.bytes)} / {formatBytes(active.size)}
+                </p>
+              </div>
+            )}
+
+            {recent.map((t) => (
+              <div key={t.id} className="flex items-center gap-2 rounded-[8px] px-2 py-1.5">
+                {t.direction === 'send' ? (
+                  <ArrowUpRight className="size-3.5 shrink-0 text-[var(--muted)]" />
+                ) : (
+                  <ArrowDownLeft className="size-3.5 shrink-0 text-[var(--muted)]" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[12px] font-medium text-[var(--primary)]">{t.name}</p>
+                  <p className="truncate font-mono text-[10px] text-[var(--muted)]">
+                    {formatBytes(t.size)} ·{' '}
+                    {t.state === 'verified' ? 'verified' : t.state === 'failed' ? 'failed' : 'canceled'}
+                  </p>
+                </div>
+                {t.state === 'verified' && <Check className="size-3 shrink-0 text-[var(--success)]" aria-hidden="true" />}
+              </div>
+            ))}
+
+            {!active && recent.length === 0 && (
+              <div className="flex flex-1 flex-col items-center justify-center p-3 text-center">
+                <ArrowRightLeft className="size-4 text-[var(--muted)]" />
+                <p className="mt-2 text-[12px] font-medium text-[var(--secondary)]">No transfers yet</p>
+                <p className="mt-0.5 text-[11px] text-[var(--muted)]">Files you send will appear here.</p>
+              </div>
+            )}
           </div>
         </div>
 

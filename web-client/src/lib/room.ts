@@ -1,10 +1,10 @@
 import type { PeerInfo } from './api'
+import type { SignalPayload } from './transfer'
 
 // Matches security.NormalizePin on the engine: 4-8 ASCII digits.
 const PIN_RE = /^\d{4,8}$/
 // Matches clipboardLimit in the Go hub.
 export const CLIP_BYTES = 32 * 1024
-const PING_EVERY = 5_000
 const RETRY_BASE = 500
 const RETRY_MAX = 8_000
 
@@ -88,6 +88,7 @@ interface WireMessage {
   at?: number
   code?: string
   message?: string
+  data?: unknown
 }
 
 interface Handlers {
@@ -96,7 +97,7 @@ interface Handlers {
   onPeerJoin: (peer: PeerInfo) => void
   onPeerLeave: (peer: PeerInfo) => void
   onClipboard: (clip: { from: string; text: string; at: number }) => void
-  onRtt: (ms: number) => void
+  onSignal: (from: string, data: SignalPayload) => void
   onProtocolError: (code: string, message: string) => void
 }
 
@@ -109,8 +110,6 @@ export class RoomSocket {
   private stopped = false
   private attempt = 0
   private retryTimer: ReturnType<typeof setTimeout> | undefined
-  private pingTimer: ReturnType<typeof setInterval> | undefined
-  private pingSentAt = 0
 
   constructor(
     private readonly pin: string,
@@ -126,7 +125,6 @@ export class RoomSocket {
   stop() {
     this.stopped = true
     if (this.retryTimer !== undefined) clearTimeout(this.retryTimer)
-    this.stopPing()
     const ws = this.ws
     this.ws = null
     ws?.close()
@@ -134,6 +132,11 @@ export class RoomSocket {
 
   sendClipboard(text: string): boolean {
     return this.send({ type: 'clipboard', text })
+  }
+
+  // SDP and ICE only ever travel to one peer, through the engine's relay.
+  sendSignal(to: string, data: SignalPayload): boolean {
+    return this.send({ type: 'signal', to, data })
   }
 
   private open() {
@@ -158,7 +161,6 @@ export class RoomSocket {
     ws.onclose = () => {
       if (this.ws !== ws) return
       this.ws = null
-      this.stopPing()
       this.scheduleRetry()
     }
   }
@@ -185,7 +187,6 @@ export class RoomSocket {
         this.attempt = 0
         this.handlers.onStatus('online')
         this.handlers.onWelcome(msg.self, msg.peers ?? [])
-        this.startPing()
         break
       case 'peer_join':
         if (msg.peer) this.handlers.onPeerJoin(msg.peer)
@@ -198,34 +199,13 @@ export class RoomSocket {
           this.handlers.onClipboard({ from: msg.from, text: msg.text, at: msg.at ?? Date.now() })
         }
         break
-      case 'pong':
-        if (this.pingSentAt > 0) {
-          const rtt = Math.round(performance.now() - this.pingSentAt)
-          this.pingSentAt = 0
-          this.handlers.onRtt(rtt)
-        }
+      case 'signal':
+        if (msg.from && msg.data) this.handlers.onSignal(msg.from, msg.data as SignalPayload)
         break
       case 'error':
         this.handlers.onProtocolError(msg.code ?? 'error', msg.message ?? 'room error')
         break
     }
-  }
-
-  private startPing() {
-    this.stopPing()
-    const ping = () => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return
-      this.pingSentAt = performance.now()
-      this.send({ type: 'ping' })
-    }
-    ping()
-    this.pingTimer = setInterval(ping, PING_EVERY)
-  }
-
-  private stopPing() {
-    if (this.pingTimer !== undefined) clearInterval(this.pingTimer)
-    this.pingTimer = undefined
-    this.pingSentAt = 0
   }
 
   private send(message: Record<string, unknown>): boolean {

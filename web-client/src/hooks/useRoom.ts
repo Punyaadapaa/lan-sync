@@ -12,6 +12,7 @@ import {
   type Clip,
   type ConnStatus,
 } from '@/lib/room'
+import { TransferManager, type SignalPayload, type Transfer } from '@/lib/transfer'
 
 // 'required' means the engine answered 403: this device must be given the PIN.
 // 'unreachable' means no engine answered; the dashboard stays visible rather
@@ -32,12 +33,14 @@ export function useRoom() {
   const [lanPeers, setLanPeers] = useState<PeerInfo[]>([])
   const [host, setHost] = useState<PeerInfo | null>(null)
   const [isLocal, setIsLocal] = useState(false)
-  const [rttMs, setRttMs] = useState<number | null>(null)
   const [clips, setClips] = useState<Clip[]>([])
   const [hash, setHash] = useState<string | null>(null)
+  const [transfers, setTransfers] = useState<Transfer[]>([])
+  const [chunksSent, setChunksSent] = useState(0)
 
   const [identity] = useState(thisDevice)
   const socketRef = useRef<RoomSocket | null>(null)
+  const managerRef = useRef<TransferManager | null>(null)
   const nameRef = useRef(new Map<string, string>())
   const clipSeq = useRef(0)
 
@@ -152,11 +155,18 @@ export function useRoom() {
   useEffect(() => {
     if (pinState !== 'ready' || !pin) return
 
-    const socket = new RoomSocket(pin, identity, {
-      onStatus: (next) => {
-        setStatus(next)
-        if (next !== 'online') setRttMs(null)
+    const manager = new TransferManager({
+      onChange: (next, chunks) => {
+        setTransfers(next)
+        setChunksSent(chunks)
       },
+      onSignal: (to: string, data: SignalPayload) => socketRef.current?.sendSignal(to, data) ?? false,
+      onNotice: (message: string) => toast.success(message),
+    })
+    managerRef.current = manager
+
+    const socket = new RoomSocket(pin, identity, {
+      onStatus: setStatus,
       onWelcome: (me, others) => {
         setSelf(me)
         setPeers(others)
@@ -168,7 +178,7 @@ export function useRoom() {
         setPeers((prev) => prev.filter((p) => p.id !== peer.id))
       },
       onClipboard: handleClipboard,
-      onRtt: setRttMs,
+      onSignal: (from, data) => void manager.handleSignal(from, data),
       onProtocolError: handleProtocolError,
     })
 
@@ -177,9 +187,17 @@ export function useRoom() {
 
     return () => {
       socket.stop()
+      manager.stop()
       if (socketRef.current === socket) socketRef.current = null
+      if (managerRef.current === manager) managerRef.current = null
     }
   }, [pin, pinState, identity, handleClipboard, handleProtocolError])
+
+  // Peer names are captured when a transfer starts or a file arrives.
+  useEffect(() => {
+    const roster = [...(self ? [self] : []), ...peers]
+    managerRef.current?.setPeers(roster.map((p) => ({ id: p.id, name: p.name })))
+  }, [self, peers])
 
   const submitPin = useCallback((value: string) => {
     const clean = value.trim()
@@ -219,6 +237,18 @@ export function useRoom() {
     setClips((prev) => prev.filter((clip) => clip.id !== id))
   }, [])
 
+  const sendFiles = useCallback((peerId: string, files: File[]): string | null => {
+    return managerRef.current?.sendFiles(peerId, files) ?? 'The room link is closed.'
+  }, [])
+
+  const cancelTransfer = useCallback((id: string) => {
+    managerRef.current?.cancel(id)
+  }, [])
+
+  const dismissTransfer = useCallback((id: string) => {
+    managerRef.current?.dismiss(id)
+  }, [])
+
   return {
     pinState,
     pin,
@@ -229,11 +259,15 @@ export function useRoom() {
     lanPeers,
     host,
     isLocal,
-    rttMs,
     roomHash: hash,
     clips,
+    transfers,
+    chunksSent,
     submitPin,
     sendClipboard,
     dismissClip,
+    sendFiles,
+    cancelTransfer,
+    dismissTransfer,
   }
 }

@@ -1,39 +1,37 @@
-import { Activity, ShieldCheck, Zap } from 'lucide-react'
+import { Activity, Gauge, ShieldCheck } from 'lucide-react'
 import { Card, CardContent } from '@/components/ui/card'
+import { formatSpeed } from '@/lib/format'
 
 const hashLabel = (hash: string | null) =>
   hash ? `${hash.slice(0, 4).toUpperCase()}…${hash.slice(-4).toUpperCase()}` : '—'
 
 export default function Telemetry({
-  peers,
-  rttMs,
+  throughput,
+  chunks,
   roomHash,
 }: {
-  peers: number
-  rttMs: number | null
+  throughput: number
+  chunks: number
   roomHash: string | null
 }) {
   const stats = [
     {
-      label: 'Latency',
-      value: rttMs === null ? '—' : String(rttMs),
-      unit: rttMs === null ? '' : 'ms',
-      context: 'WebSocket round-trip',
-      icon: Zap,
-      accent: true,
+      label: 'Throughput',
+      value: throughput > 0 ? formatSpeed(throughput) : '0 B/s',
+      context: 'Direct to peer',
+      icon: Gauge,
+      accent: throughput > 0,
     },
     {
-      label: 'In room',
-      value: String(peers),
-      unit: '',
-      context: 'Devices on this engine',
+      label: 'Chunks sent',
+      value: chunks.toLocaleString('en-US'),
+      context: '64 KB each',
       icon: Activity,
       accent: false,
     },
     {
-      label: 'Room Hash',
+      label: 'Room hash',
       value: hashLabel(roomHash),
-      unit: '',
       context: 'SHA-256 room isolation',
       icon: ShieldCheck,
       accent: false,
@@ -61,7 +59,7 @@ export default function Telemetry({
                 <Icon className={`size-3 sm:size-3.5 shrink-0 ${s.accent ? 'text-[var(--accent)]' : 'text-[var(--muted)]'}`} />
               </div>
 
-              <div className="my-1 sm:my-1.5 flex items-baseline gap-1 sm:gap-1.5">
+              <div className="my-1 sm:my-1.5 flex items-baseline gap-1 sm:gap-1.5 min-w-0">
                 <span
                   className={`font-mono text-[16px] sm:text-[20px] md:text-[24px] font-semibold tracking-tight truncate ${
                     s.accent ? 'text-[var(--accent-text)]' : 'text-[var(--primary)]'
@@ -69,11 +67,6 @@ export default function Telemetry({
                 >
                   {s.value}
                 </span>
-                {s.unit && (
-                  <span className="font-mono text-[10px] sm:text-[12px] font-medium text-[var(--secondary)] shrink-0">
-                    {s.unit}
-                  </span>
-                )}
               </div>
 
               <span className="text-[10px] sm:text-[11px] font-mono text-[var(--muted)] truncate hidden sm:block">

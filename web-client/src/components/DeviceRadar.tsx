@@ -36,10 +36,14 @@ const SLOTS = [
 
 export default function DeviceRadar({
   devices,
+  activeId,
+  activeLabel,
   selectedId,
   onSelectDevice,
 }: {
   devices: Device[]
+  activeId?: string
+  activeLabel?: string
   selectedId?: string
   onSelectDevice?: (device: Device) => void
 }) {
@@ -181,6 +185,7 @@ export default function DeviceRadar({
         {filteredPeers.map((peer) => {
           const pos = SLOTS[peers.findIndex((p) => p.id === peer.id) % SLOTS.length] ?? SLOTS[0]
           const isSelected = selectedId === peer.id
+          const isActive = activeId === peer.id
 
           return (
             <div
@@ -191,14 +196,21 @@ export default function DeviceRadar({
             >
               <div className="relative">
                 {/* Selected Ring */}
-                {isSelected && (
+                {isSelected && !isActive && (
                   <span className="absolute -inset-1 rounded-full border border-[var(--primary)]" />
+                )}
+
+                {/* Active transfer ring */}
+                {isActive && (
+                  <span className="absolute -inset-[5px] rounded-full border-2 border-[var(--accent)]" aria-hidden="true" />
                 )}
 
                 {/* Device 48px Chip */}
                 <div
                   className={`relative flex h-[48px] w-[48px] items-center justify-center rounded-full border transition-all shadow-sm ${
-                    isSelected
+                    isActive
+                      ? 'border-[var(--accent)] bg-[var(--raised)] text-[var(--accent-text)]'
+                      : isSelected
                       ? 'border-[var(--primary)] bg-[var(--raised)] text-[var(--primary)]'
                       : 'border-[var(--border)] bg-[var(--surface)] text-[var(--secondary)] group-hover:border-[var(--secondary)] group-hover:scale-105'
                   }`}
@@ -226,8 +238,18 @@ export default function DeviceRadar({
               <span className="mt-1.5 text-[12px] font-semibold text-[var(--primary)] transition-colors group-hover:text-[var(--accent)] whitespace-nowrap">
                 {peer.name}
               </span>
-              <span className="font-mono text-[11px] text-[var(--muted)] whitespace-nowrap">
-                {peer.addr ? `${peer.addr} · ${peer.transport}` : peer.host ? 'room host' : peer.transport}
+              <span
+                className={`font-mono text-[11px] whitespace-nowrap ${
+                  isActive ? 'text-[var(--accent-text)]' : 'text-[var(--muted)]'
+                }`}
+              >
+                {isActive && activeLabel
+                  ? activeLabel
+                  : peer.addr
+                  ? `${peer.addr} · ${peer.transport}`
+                  : peer.host
+                  ? 'room host'
+                  : peer.transport}
               </span>
             </div>
           )

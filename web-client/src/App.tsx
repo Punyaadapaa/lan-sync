@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import {
   ArrowRightLeft,
   Clipboard,
@@ -20,6 +20,7 @@ import ClipboardBox from './components/ClipboardBox'
 import QrPairingModal from './components/QrPairingModal'
 import PinGate from './components/PinGate'
 import { useRoom } from './hooks/useRoom'
+import { isActive, transferPercent } from './lib/transfer'
 
 function kindToType(kind: string): Device['type'] {
   if (kind === 'mobile' || kind === 'browser' || kind === 'tv') return kind
@@ -32,14 +33,13 @@ function formatAddr(addr?: string): string | undefined {
   return addr === '::1' || addr === '127.0.0.1' ? 'localhost' : addr
 }
 
-const notEnabled = () => toast.info('File transfer is not enabled in this build')
-
 export default function App() {
   const room = useRoom()
   const [showQr, setShowQr] = useState(false)
   const [dark, setDark] = useState(false)
   const [selectedId, setSelectedId] = useState<string>()
   const [mobileTab, setMobileTab] = useState<'radar' | 'devices' | 'transfer' | 'clipboard'>('radar')
+  const fileInput = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
@@ -102,6 +102,43 @@ export default function App() {
 
   const pairingUrl = room.pin ? `${window.location.origin}/?pin=${room.pin}` : ''
   const pair = () => (room.pin ? setShowQr(true) : toast.info('Join a room first'))
+
+  // Only another browser in the room can take a WebRTC offer; the engine machine
+  // and LAN agents are discovery-only here.
+  const browserPeers = devices.filter((d) => !d.self && d.transport === 'browser')
+  const target = browserPeers.find((d) => d.id === selectedId) ?? browserPeers[0]
+  const activeTransfer = room.transfers.find((t) => isActive(t.state))
+  const throughput = room.transfers.reduce((sum, t) => (isActive(t.state) ? sum + t.speed : sum), 0)
+  const activeLabel = activeTransfer
+    ? `${activeTransfer.direction === 'send' ? 'Sending' : 'Receiving'} · ${transferPercent(activeTransfer)}%`
+    : undefined
+
+  const pickFiles = () => {
+    if (!target) {
+      toast.info('No browser peer in this room yet')
+      return
+    }
+    fileInput.current?.click()
+  }
+
+  const sendToPeer = (files: File[]) => {
+    if (!target) {
+      toast.info('No browser peer in this room yet')
+      return
+    }
+    const error = room.sendFiles(target.id, files)
+    if (error) {
+      toast.error(error)
+      return
+    }
+    toast.info(files.length === 1 ? `Sending ${files[0].name}` : `Sending ${files.length} files`)
+  }
+
+  const onFileInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    if (files.length) sendToPeer(files)
+  }
 
   const select = (device: Device) => {
     setSelectedId(device.id)
@@ -199,15 +236,16 @@ export default function App() {
                 <TooltipTrigger asChild>
                   <button
                     type="button"
-                    onClick={notEnabled}
-                    className="h-9 sm:h-10 gap-2 rounded-[10px] sm:rounded-[12px] bg-[var(--primary)] px-3 sm:px-5 lg:px-6 text-[13px] font-semibold text-[var(--canvas)] hover:bg-[var(--secondary)] shadow-xs transition-all cursor-pointer whitespace-nowrap inline-flex items-center justify-center shrink-0 min-w-0 sm:min-w-[136px]"
+                    onClick={pickFiles}
+                    disabled={!online}
+                    className="h-9 sm:h-10 gap-2 rounded-[10px] sm:rounded-[12px] bg-[var(--primary)] px-3 sm:px-5 lg:px-6 text-[13px] font-semibold text-[var(--canvas)] hover:bg-[var(--secondary)] shadow-xs transition-all cursor-pointer whitespace-nowrap inline-flex items-center justify-center shrink-0 min-w-0 sm:min-w-[136px] disabled:opacity-50 disabled:cursor-not-allowed"
                     aria-label="Send files"
                   >
                     <Plus className="size-4 shrink-0" />
                     <span className="hidden sm:inline">Send files</span>
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>Send files (not enabled in this build)</TooltipContent>
+                <TooltipContent>{target ? `Send files to ${target.name}` : 'Send files'}</TooltipContent>
               </Tooltip>
             </TooltipProvider>
           </div>
@@ -217,7 +255,7 @@ export default function App() {
         <div className="flex lg:hidden mb-3 rounded-[12px] border border-[var(--border)] bg-[var(--surface)] p-1 flex-shrink-0 grid grid-cols-4 gap-1">
           <button
             onClick={() => setMobileTab('radar')}
-            className={`py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
+            className={`min-w-0 py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
               mobileTab === 'radar'
                 ? 'bg-[var(--raised)] text-[var(--primary)] font-semibold shadow-xs'
                 : 'text-[var(--secondary)] hover:text-[var(--primary)]'
@@ -228,7 +266,7 @@ export default function App() {
           </button>
           <button
             onClick={() => setMobileTab('devices')}
-            className={`py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
+            className={`min-w-0 py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
               mobileTab === 'devices'
                 ? 'bg-[var(--raised)] text-[var(--primary)] font-semibold shadow-xs'
                 : 'text-[var(--secondary)] hover:text-[var(--primary)]'
@@ -239,7 +277,7 @@ export default function App() {
           </button>
           <button
             onClick={() => setMobileTab('transfer')}
-            className={`py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
+            className={`min-w-0 py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
               mobileTab === 'transfer'
                 ? 'bg-[var(--raised)] text-[var(--primary)] font-semibold shadow-xs'
                 : 'text-[var(--secondary)] hover:text-[var(--primary)]'
@@ -250,7 +288,7 @@ export default function App() {
           </button>
           <button
             onClick={() => setMobileTab('clipboard')}
-            className={`py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
+            className={`min-w-0 py-1.5 px-1.5 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 sm:gap-1.5 transition-all ${
               mobileTab === 'clipboard'
                 ? 'bg-[var(--raised)] text-[var(--primary)] font-semibold shadow-xs'
                 : 'text-[var(--secondary)] hover:text-[var(--primary)]'
@@ -267,6 +305,7 @@ export default function App() {
           <div className={`min-h-0 flex-col ${mobileTab === 'devices' ? 'flex flex-1' : 'hidden lg:flex'}`}>
             <DeviceRail
               devices={devices}
+              transfers={room.transfers}
               selectedId={selectedId}
               onSelectDevice={select}
               onPair={pair}
@@ -276,17 +315,31 @@ export default function App() {
           {/* Column 2 (Center): Radar Discovery + Telemetry */}
           <div className={`min-h-0 flex-col gap-3.5 ${mobileTab === 'radar' ? 'flex flex-1' : 'hidden lg:flex'}`}>
             {/* Enlarged Radar Card taking primary flexible space */}
-            <DeviceRadar devices={devices} selectedId={selectedId} onSelectDevice={select} />
+            <DeviceRadar
+              devices={devices}
+              selectedId={selectedId}
+              activeId={activeTransfer?.peerId}
+              activeLabel={activeLabel}
+              onSelectDevice={select}
+            />
             {/* Telemetry Strip neatly anchored at the bottom of the center column */}
             <div className="flex-shrink-0">
-              <Telemetry peers={devices.length} rttMs={room.rttMs} roomHash={room.roomHash} />
+              <Telemetry throughput={throughput} chunks={room.chunksSent} roomHash={room.roomHash} />
             </div>
           </div>
 
           {/* Column 3 (Right): Active Transfer + Universal Clipboard */}
           <div className={`min-h-0 flex-col gap-3.5 ${(mobileTab === 'transfer' || mobileTab === 'clipboard') ? 'flex flex-1' : 'hidden lg:flex'}`}>
             <div className={`flex-shrink-0 ${mobileTab === 'clipboard' ? 'hidden lg:block' : 'block'}`}>
-              <TransferCard />
+              <TransferCard
+                transfers={room.transfers}
+                targetName={target?.name}
+                connected={online}
+                onPick={pickFiles}
+                onDrop={sendToPeer}
+                onCancel={room.cancelTransfer}
+                onDismiss={room.dismissTransfer}
+              />
             </div>
             {/* ClipboardBox */}
             <div className={`flex-1 min-h-0 flex flex-col ${mobileTab === 'transfer' ? 'hidden lg:flex' : 'flex'}`}>
@@ -309,6 +362,17 @@ export default function App() {
           <span>Wi-Fi Multicast 239.255.77.77:53318</span>
         </footer>
       </div>
+
+      {/* File picker used by the header CTA and the transfer card */}
+      <input
+        ref={fileInput}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={onFileInput}
+        aria-hidden="true"
+        tabIndex={-1}
+      />
 
       {/* Pairing Modal */}
       {showQr && room.pin && (
