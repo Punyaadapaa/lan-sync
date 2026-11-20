@@ -33,6 +33,16 @@ function formatAddr(addr?: string): string | undefined {
   return addr === '::1' || addr === '127.0.0.1' ? 'localhost' : addr
 }
 
+// A pairing link opened on localhost is useless to a phone: swap in the
+// machine's LAN address so the QR code actually resolves.
+function pairingOrigin(primaryIp: string | null): string {
+  const { hostname, protocol, port } = window.location
+  const loopback =
+    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]'
+  if (!loopback || !primaryIp) return window.location.origin
+  return `${protocol}//${primaryIp}${port ? `:${port}` : ''}`
+}
+
 export default function App() {
   const room = useRoom()
   const [showQr, setShowQr] = useState(false)
@@ -100,13 +110,23 @@ export default function App() {
     ? 'bg-[var(--accent)]'
     : 'bg-[var(--destructive)]'
 
-  const pairingUrl = room.pin ? `${window.location.origin}/?pin=${room.pin}` : ''
+  const pairingUrl = room.pin
+    ? `${pairingOrigin(room.primaryIp)}/?pin=${room.pin}`
+    : ''
   const pair = () => (room.pin ? setShowQr(true) : toast.info('Join a room first'))
 
   // Only another browser in the room can take a WebRTC offer; the engine machine
   // and LAN agents are discovery-only here.
   const browserPeers = devices.filter((d) => !d.self && d.transport === 'browser')
-  const target = browserPeers.find((d) => d.id === selectedId) ?? browserPeers[0]
+  // An explicit selection is honored: picking a LAN device must not silently
+  // redirect the file to some other browser.
+  const selected = devices.find((d) => d.id === selectedId)
+  const target = selectedId === undefined ? browserPeers[0] : browserPeers.find((d) => d.id === selectedId)
+  const noTarget = () => {
+    if (selected?.self) toast.info('That is this device. Pick another browser peer.')
+    else if (selected) toast.info('Only another browser can receive files in this build.')
+    else toast.info('No browser peer in this room yet')
+  }
   const activeTransfer = room.transfers.find((t) => isActive(t.state))
   const throughput = room.transfers.reduce((sum, t) => (isActive(t.state) ? sum + t.speed : sum), 0)
   const activeLabel = activeTransfer
@@ -115,7 +135,7 @@ export default function App() {
 
   const pickFiles = () => {
     if (!target) {
-      toast.info('No browser peer in this room yet')
+      noTarget()
       return
     }
     fileInput.current?.click()
@@ -123,7 +143,7 @@ export default function App() {
 
   const sendToPeer = (files: File[]) => {
     if (!target) {
-      toast.info('No browser peer in this room yet')
+      noTarget()
       return
     }
     const error = room.sendFiles(target.id, files)

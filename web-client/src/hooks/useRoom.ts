@@ -33,6 +33,7 @@ export function useRoom() {
   const [lanPeers, setLanPeers] = useState<PeerInfo[]>([])
   const [host, setHost] = useState<PeerInfo | null>(null)
   const [isLocal, setIsLocal] = useState(false)
+  const [primaryIp, setPrimaryIp] = useState<string | null>(null)
   const [clips, setClips] = useState<Clip[]>([])
   const [hash, setHash] = useState<string | null>(null)
   const [transfers, setTransfers] = useState<Transfer[]>([])
@@ -53,14 +54,15 @@ export function useRoom() {
 
     const resolve = async () => {
       try {
-        const localPin = await fetchRoomPin()
+        const info = await fetchRoomPin()
         if (cancelled) return
-        setIsLocal(localPin !== null)
+        setIsLocal(info !== null)
+        setPrimaryIp(info?.primary ?? null)
         if (urlPin) {
           setPin(urlPin)
           setPinState('ready')
-        } else if (localPin) {
-          setPin(localPin)
+        } else if (info) {
+          setPin(info.pin)
           setPinState('ready')
         } else {
           setPinState('required')
@@ -259,6 +261,7 @@ export function useRoom() {
     lanPeers,
     host,
     isLocal,
+    primaryIp,
     roomHash: hash,
     clips,
     transfers,

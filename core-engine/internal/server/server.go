@@ -145,7 +145,11 @@ func (e *Engine) handleRoom(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"pin": e.cfg.Pin})
+	body := map[string]string{"pin": e.cfg.Pin}
+	if ip := lan.PrimaryIPv4(); ip != nil {
+		body["primary"] = ip.String()
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (e *Engine) handlePeers(w http.ResponseWriter, r *http.Request) {

@@ -34,3 +34,29 @@ func LocalIPv4s() []net.IP {
 	}
 	return out
 }
+
+// PrimaryIPv4 is the address another device should use to reach this machine:
+// the source address the OS picks for the default route. A UDP dial sends no
+// packets, so this works offline; a VirtualBox or Tailscale adapter can win
+// that route, but the client only uses this for the display link.
+func PrimaryIPv4() net.IP {
+	if conn, err := net.Dial("udp", "8.8.8.8:53"); err == nil {
+		defer conn.Close()
+		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+			if ip := addr.IP.To4(); ip != nil && !ip.IsLoopback() {
+				return ip
+			}
+		}
+	}
+
+	addrs := LocalIPv4s()
+	for _, ip := range addrs {
+		if ip.IsPrivate() {
+			return ip
+		}
+	}
+	if len(addrs) > 0 {
+		return addrs[0]
+	}
+	return nil
+}

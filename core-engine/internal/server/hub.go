@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 )
 
@@ -25,6 +27,10 @@ const (
 	outQueue = 64
 	// helloTimeout is the time a fresh socket has to identify itself.
 	helloTimeout = 10 * time.Second
+	// maxMessage bounds one inbound message. The largest legitimate payload is
+	// an SDP signal (64 KiB) or a clip (32 KiB); without a cap one client could
+	// make the engine buffer arbitrary memory.
+	maxMessage = 256 * 1024
 )
 
 // peer is one browser or native client attached to the room.
@@ -276,11 +282,49 @@ func normalizeKind(kind string) string {
 // readMessage decodes one JSON frame from the client. Control frames are
 // answered by gobwas into the buffered writer, so it is flushed here.
 func readMessage(p *peer) (inbound, error) {
-	data, _, err := wsutil.ReadClientData(p.rw)
-	p.flushControl()
-	if err != nil {
-		return inbound{}, err
+	control := wsutil.ControlFrameHandler(p.rw, ws.StateServerSide)
+	rd := wsutil.Reader{
+		Source:         p.rw,
+		State:          ws.StateServerSide,
+		CheckUTF8:      true,
+		MaxFrameSize:   maxMessage,
+		OnIntermediate: control,
 	}
+
+	var data []byte
+	for {
+		hdr, err := rd.NextFrame()
+		if err != nil {
+			p.flushControl()
+			return inbound{}, err
+		}
+		if hdr.OpCode.IsControl() {
+			if err := control(hdr, &rd); err != nil {
+				p.flushControl()
+				return inbound{}, err
+			}
+			continue
+		}
+		if hdr.OpCode&(ws.OpText|ws.OpBinary) == 0 {
+			if err := rd.Discard(); err != nil {
+				p.flushControl()
+				return inbound{}, err
+			}
+			continue
+		}
+
+		// MaxFrameSize only bounds one frame; fragmented messages are capped here.
+		data, err = io.ReadAll(io.LimitReader(&rd, maxMessage+1))
+		p.flushControl()
+		if err != nil {
+			return inbound{}, err
+		}
+		if len(data) > maxMessage {
+			return inbound{}, wsutil.ErrFrameTooLarge
+		}
+		break
+	}
+
 	var msg inbound
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return inbound{}, fmt.Errorf("decode message: %w", err)

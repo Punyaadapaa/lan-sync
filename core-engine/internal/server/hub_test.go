@@ -210,6 +210,21 @@ func TestDuplicatePeerIDIsRejected(t *testing.T) {
 	}
 }
 
+func TestOversizedFrameIsRejected(t *testing.T) {
+	_, srv := testEngine(t)
+	c := dialWS(t, srv)
+	c.hello(t, "phone", "Phone")
+
+	if err := wsutil.WriteClientText(c.conn, []byte(strings.Repeat("x", maxMessage+1024))); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if b, err := wsutil.ReadServerText(c); err == nil {
+		t.Fatalf("socket stayed open after an oversized frame: %q", b)
+	}
+}
+
 func TestOversizedClipboardIsRejected(t *testing.T) {
 	_, srv := testEngine(t)
 	c := dialWS(t, srv)

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react'
+import { useRef, useState, type DragEvent } from 'react'
 import { ArrowDownLeft, ArrowUpRight, Check, HardDrive, UploadCloud, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -24,20 +24,11 @@ export default function TransferCard({
   onDismiss: (id: string) => void
 }) {
   const [dragging, setDragging] = useState(false)
-  const [now, setNow] = useState(() => Date.now())
   const dragDepth = useRef(0)
 
   const active = transfers.filter((t) => isActive(t.state))
   const current = active[0]
   const done = transfers.filter((t) => !isActive(t.state)).reverse().slice(0, 4)
-
-  // Stall detection: a transfer that stops moving should say so instead of
-  // claiming success forever. One shared tick keeps the row cheap.
-  useEffect(() => {
-    if (!active.length) return
-    const timer = setInterval(() => setNow(Date.now()), 1_000)
-    return () => clearInterval(timer)
-  }, [active.length])
 
   const pick = () => {
     if (!connected) {
@@ -70,8 +61,7 @@ export default function TransferCard({
     if (t.state === 'verifying') return 'Verifying SHA-256 checksum'
     const size = `${formatBytes(t.bytes)} / ${formatBytes(t.size)}`
     const speed = t.speed > 0 ? ` · ${formatSpeed(t.speed)}` : ''
-    const idle = Date.now() - now > 5_000 ? ' · stalled' : ''
-    return `${size}${speed}${idle}`
+    return `${size}${speed}`
   }
 
   return (
