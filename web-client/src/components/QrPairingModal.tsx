@@ -9,15 +9,18 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import QrCode from '@/components/QrCode'
 import { copyText } from '@/lib/utils'
 
 export default function QrPairingModal({
   url,
   pin,
+  peers,
   onClose,
 }: {
   url: string
   pin: string
+  peers: number
   onClose: () => void
 }) {
   const [copied, setCopied] = useState(false)
@@ -34,7 +37,7 @@ export default function QrPairingModal({
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-[380px] rounded-[18px] border-[var(--border)] bg-[var(--surface)] p-6 shadow-xl">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] max-w-[380px] overflow-y-auto rounded-[18px] border-[var(--border)] bg-[var(--surface)] p-6 shadow-xl">
         <DialogHeader className="text-left space-y-1">
           <div className="flex items-center gap-2 text-[var(--accent)]">
             <Link2 className="size-4" />
@@ -44,11 +47,30 @@ export default function QrPairingModal({
             Join this room
           </DialogTitle>
           <DialogDescription className="text-[12px] text-[var(--secondary)]">
-            Open the link on any device on the same Wi-Fi, or enter the room PIN there.
+            Scan the code with a phone camera, or enter the room PIN on any device on the same Wi-Fi.
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-1.5 mt-2">
+        <div className="flex justify-center">
+          <div className="rounded-[14px] border border-[var(--border)] bg-white p-2 shadow-sm">
+            <QrCode value={url} size={176} label={`QR code to join room ${pin}`} />
+          </div>
+        </div>
+
+        <div
+          aria-live="polite"
+          className="flex items-center justify-center gap-2 text-[11px] font-mono text-[var(--muted)]"
+        >
+          <span
+            className={`size-2 rounded-full ${
+              peers > 0 ? 'bg-[var(--success)]' : 'bg-[var(--accent)] animate-pulse'
+            }`}
+          />
+          {peers > 0 ? `${peers} device${peers === 1 ? '' : 's'} in this room` : 'Waiting for a device to scan…'}
+        </div>
+
+        {/* Room PIN Display in Monospace Boxes */}
+        <div className="space-y-1.5">
           <div className="flex items-center justify-between text-[11px] text-[var(--muted)]">
             <span>Room PIN</span>
             <span>Readable on the host only</span>
@@ -65,6 +87,7 @@ export default function QrPairingModal({
           </div>
         </div>
 
+        {/* Pairing URL Bar */}
         <div className="flex items-center gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--canvas)] p-1.5 pl-3">
           <span className="truncate font-mono text-[11px] text-[var(--secondary)]">{url}</span>
         </div>

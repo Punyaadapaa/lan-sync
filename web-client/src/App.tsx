@@ -33,13 +33,17 @@ function formatAddr(addr?: string): string | undefined {
   return addr === '::1' || addr === '127.0.0.1' ? 'localhost' : addr
 }
 
-// A pairing link opened on localhost is useless to a phone: swap in the
-// machine's LAN address so the QR code actually resolves.
+// A pairing link opened on localhost (or a non-LAN address such as Tailscale)
+// is useless to a phone: swap in the machine's LAN address so the QR resolves.
+const ipv4 = /^\d{1,3}(\.\d{1,3}){3}$/
+const privateLan = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
+
 function pairingOrigin(primaryIp: string | null): string {
   const { hostname, protocol, port } = window.location
   const loopback =
     hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]'
-  if (!loopback || !primaryIp) return window.location.origin
+  const offLan = ipv4.test(hostname) && !privateLan.test(hostname)
+  if (!primaryIp || (!loopback && !offLan)) return window.location.origin
   return `${protocol}//${primaryIp}${port ? `:${port}` : ''}`
 }
 
@@ -396,7 +400,12 @@ export default function App() {
 
       {/* Pairing Modal */}
       {showQr && room.pin && (
-        <QrPairingModal url={pairingUrl} pin={room.pin} onClose={() => setShowQr(false)} />
+        <QrPairingModal
+          url={pairingUrl}
+          pin={room.pin}
+          peers={room.peers.length}
+          onClose={() => setShowQr(false)}
+        />
       )}
 
       {/* Toast Notifier */}
