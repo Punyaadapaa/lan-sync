@@ -66,7 +66,10 @@ func TestRandomPinIsUsable(t *testing.T) {
 }
 
 func TestPairTokenValidation(t *testing.T) {
-	stored := GeneratePairToken("4829")
+	stored, err := GeneratePairToken("4829")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ValidatePairToken(stored, PairToken{Token: stored.Token, Room: "4829"}) {
 		t.Fatal("valid token rejected")
 	}

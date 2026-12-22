@@ -187,7 +187,11 @@ func (e *Engine) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	token := security.GeneratePairToken(e.cfg.Pin)
+	token, err := security.GeneratePairToken(e.cfg.Pin)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not generate pair token"})
+		return
+	}
 	e.pairMu.Lock()
 	e.pairToken = token
 	e.pairUsed = false
@@ -509,7 +513,9 @@ func (e *Engine) checkRoom(room, pair string) bool {
 	return subtle.ConstantTimeCompare([]byte(strings.ToLower(room)), []byte(e.cfg.RoomHash)) == 1
 }
 
-// isLocalRequest reports whether the request came from this machine, either
+// isLocalRequest reports whether the request came from a local interface IP.
+// Assumes no NAT/proxy in front of the engine that would rewrite remote
+// traffic to look local; on a home LAN that holds, behind a proxy use loopback.
 // through loopback or through one of its own interface addresses.
 func isLocalRequest(r *http.Request) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

@@ -26,7 +26,8 @@ const (
 	maxPacket     = 4096
 )
 
-// Peer is another engine on this network, already filtered to our room.
+// Peer is another engine on this network. Room membership is not announced:
+// the PIN is checked only when a peer opens the WebSocket to this engine.
 type Peer struct {
 	ID       string    `json:"id"`
 	Name     string    `json:"name"`
@@ -39,7 +40,6 @@ type Peer struct {
 // fragmentation, no retries.
 type packet struct {
 	V    int    `json:"v"`
-	Room string `json:"room"`
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Port int    `json:"port"`
@@ -48,7 +48,6 @@ type packet struct {
 
 // Discovery is the announce/listen loop. The zero value is not usable; call New.
 type Discovery struct {
-	room string
 	self packet
 	port int
 
@@ -63,13 +62,13 @@ type Discovery struct {
 	wg        sync.WaitGroup
 }
 
-// New prepares discovery for one room. port is the HTTPS port this engine
-// listens on, so peers know where to connect.
-func New(roomHash, id, name, kind string, port int) *Discovery {
+// New prepares discovery. port is the HTTPS port this engine listens on, so
+// peers know where to connect. No room hash is announced: announcing an
+// offline-brute-forceable hash of a 6-digit PIN would leak the PIN itself.
+func New(id, name, kind string, port int) *Discovery {
 	return &Discovery{
-		room:  roomHash,
 		port:  port,
-		self:  packet{V: packetVersion, Room: roomHash, ID: id, Name: name, Kind: kind, Port: port},
+		self:  packet{V: packetVersion, ID: id, Name: name, Kind: kind, Port: port},
 		peers: make(map[string]Peer),
 		done:  make(chan struct{}),
 	}
@@ -199,7 +198,7 @@ func (d *Discovery) handlePacket(src net.IP, b []byte) {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return
 	}
-	if p.V != packetVersion || p.Room != d.room || p.ID == "" || p.ID == d.self.ID {
+	if p.V != packetVersion || p.ID == "" || p.ID == d.self.ID {
 		return
 	}
 	if p.Port <= 0 || p.Port > 65535 {

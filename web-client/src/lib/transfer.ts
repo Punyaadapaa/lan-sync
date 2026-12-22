@@ -10,11 +10,30 @@ const STALL_TIMEOUT = 20_000
 const STALL_CHECK = 3_000
 const DONE_LIMIT = 20
 const EMIT_GAP = 80
+// Receiver must approve an incoming file within this window or it is declined.
+const ACCEPT_TIMEOUT = 60_000
+// Without File System Access streaming, chunks live in RAM until the end.
+export const BLOB_MAX_BYTES = 500 * 1024 * 1024
+
+// Minimal shape of showSaveFilePicker, which is not in the standard DOM lib.
+interface FileSystemWritable {
+  write(data: BufferSource): Promise<void>
+  close(): Promise<void>
+  abort?(): Promise<void>
+}
+type SaveFilePicker = (options: { suggestedName?: string }) => Promise<{
+  createWritable(): Promise<FileSystemWritable>
+}>
+
+export function supportsDiskStreaming(): boolean {
+  return typeof window !== 'undefined' && 'showSaveFilePicker' in window
+}
 
 export type TransferDirection = 'send' | 'receive'
 export type TransferState =
   | 'queued'
   | 'connecting'
+  | 'pending'
   | 'sending'
   | 'receiving'
   | 'verifying'
@@ -39,7 +58,14 @@ export interface Transfer {
 }
 
 export function isActive(state: TransferState): boolean {
-  return state === 'queued' || state === 'connecting' || state === 'sending' || state === 'receiving' || state === 'verifying'
+  return (
+    state === 'queued' ||
+    state === 'connecting' ||
+    state === 'pending' ||
+    state === 'sending' ||
+    state === 'receiving' ||
+    state === 'verifying'
+  )
 }
 
 export function transferPercent(t: Transfer): number {
@@ -85,7 +111,15 @@ interface InLink {
   remoteSet: boolean
   ice: RTCIceCandidateInit[]
   channel?: RTCDataChannel
-  current: { id: string; hash: Sha256; parts: BlobPart[] } | null
+  pending?: { id: string; timer: ReturnType<typeof setTimeout> }
+  current: {
+    id: string
+    hash: Sha256
+    parts: BlobPart[]
+    writer: FileSystemWritable | null
+    writes: Promise<void>
+    writeError?: unknown
+  } | null
   closed: boolean
 }
 
@@ -101,6 +135,7 @@ export class TransferManager {
   // Timestamp of the last byte moved; used by the stall watchdog.
   private readonly moved = new Map<string, number>()
   private readonly acks = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly acceptWaits = new Map<string, { finish: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }>()
   private readonly names = new Map<string, string>()
   private readonly out = new Map<string, OutLink>()
   private readonly outByPeer = new Map<string, OutLink>()
@@ -170,11 +205,16 @@ export class TransferManager {
         if (link.channel.readyState === 'open') this.post(link.channel, { k: 'cancel', id })
       }
     } else {
-      const link = [...this.inc.values()].find((l) => l.current?.id === id)
+      const link = [...this.inc.values()].find((l) => l.current?.id === id || l.pending?.id === id)
+      if (link?.pending?.id === id) {
+        this.rejectIncoming(id, 'Canceled.', 'canceled')
+        return
+      }
       if (link) {
         if (link.channel?.readyState === 'open') this.post(link.channel, { k: 'cancel', id })
         if (link.current?.id === id) {
           link.current.parts.length = 0
+          if (link.current.writer) void link.current.writer.abort?.().catch(() => undefined)
           link.current = null
         }
       }
@@ -190,12 +230,60 @@ export class TransferManager {
     this.emit(true)
   }
 
+  // Receiver approval for an incoming file. Picking the save target happens
+  // here so the browser still sees a user gesture when opening the picker.
+  async acceptTransfer(id: string): Promise<void> {
+    const t = this.transfers.get(id)
+    if (!t || t.direction !== 'receive' || t.state !== 'pending') return
+    const link = [...this.inc.values()].find((l) => l.pending?.id === id)
+    if (!link || !link.pending || !link.channel) return
+    clearTimeout(link.pending.timer)
+    link.pending = undefined
+
+    let writer: FileSystemWritable | null = null
+    if (supportsDiskStreaming()) {
+      try {
+        const picker = (window as unknown as { showSaveFilePicker: SaveFilePicker }).showSaveFilePicker
+        const handle = await picker({ suggestedName: t.name })
+        writer = await handle.createWritable()
+      } catch {
+        this.post(link.channel, { k: 'reject', id, reason: 'Declined.' })
+        this.settle(t, 'canceled', 'Declined.')
+        this.emit(true)
+        return
+      }
+    } else if (t.size > BLOB_MAX_BYTES) {
+      const reason = 'File is larger than the 500 MB in-memory limit of this browser.'
+      this.post(link.channel, { k: 'reject', id, reason })
+      this.settle(t, 'failed', reason)
+      this.handlers.onNotice('File too large for this browser. Use Chrome or Edge for disk streaming.')
+      this.emit(true)
+      return
+    }
+
+    link.current = { id, hash: new Sha256(), parts: [], writer, writes: Promise.resolve() }
+    t.state = 'receiving'
+    this.starts.set(id, Date.now())
+    this.moved.set(id, Date.now())
+    this.post(link.channel, { k: 'accept', id })
+    this.emit(true)
+  }
+
+  rejectTransfer(id: string) {
+    this.rejectIncoming(id, 'Declined.', 'canceled')
+  }
+
   stop() {
     this.running = false
     clearInterval(this.watchdog)
     if (this.emitTimer !== undefined) clearTimeout(this.emitTimer)
     for (const timer of this.acks.values()) clearTimeout(timer)
     this.acks.clear()
+    for (const wait of this.acceptWaits.values()) {
+      clearTimeout(wait.timer)
+      wait.finish(false)
+    }
+    this.acceptWaits.clear()
 
     for (const link of this.out.values()) this.closeOut(link)
     for (const link of this.inc.values()) this.closeIn(link)
@@ -309,6 +397,9 @@ export class TransferManager {
     this.emit(true)
     this.post(channel, { k: 'file', id: t.id, name: t.name, size: t.size })
 
+    const accepted = await this.waitAccept(t)
+    if (!accepted || this.halted(t)) return
+
     const hash = new Sha256()
     let offset = 0
     while (offset < job.file.size) {
@@ -350,6 +441,26 @@ export class TransferManager {
     )
   }
 
+  // The sender waits here until the receiver accepts or declines the file.
+  private waitAccept(t: Transfer): Promise<boolean> {
+    return new Promise((resolve) => {
+      const finish = (ok: boolean) => {
+        const entry = this.acceptWaits.get(t.id)
+        if (!entry || entry.finish !== finish) return
+        this.acceptWaits.delete(t.id)
+        clearTimeout(entry.timer)
+        resolve(ok)
+      }
+      const timer = setTimeout(() => {
+        if (!this.acceptWaits.has(t.id)) return
+        this.settle(t, 'failed', 'The receiver did not respond.')
+        const link = this.outByPeer.get(t.peerId)
+        if (link) this.post(link.channel, { k: 'cancel', id: t.id })
+      }, ACCEPT_TIMEOUT)
+      this.acceptWaits.set(t.id, { finish, timer })
+    })
+  }
+
   private async waitForDrain(channel: RTCDataChannel, t: Transfer) {
     while (channel.readyState === 'open' && channel.bufferedAmount > HIGH_WATER) {
       if (this.halted(t)) return
@@ -362,7 +473,7 @@ export class TransferManager {
   }
 
   private handleControl(peerId: string, raw: string) {
-    let msg: { k?: string; id?: string; sha?: string; error?: string }
+    let msg: { k?: string; id?: string; sha?: string; error?: string; reason?: string }
     try {
       msg = JSON.parse(raw) as typeof msg
     } catch {
@@ -370,6 +481,18 @@ export class TransferManager {
     }
     const t = msg.id ? this.transfers.get(msg.id) : undefined
     if (!t || t.direction !== 'send' || t.peerId !== peerId) return
+
+    if (msg.k === 'accept') {
+      this.acceptWaits.get(t.id)?.finish(true)
+      return
+    }
+    if (msg.k === 'reject') {
+      const wait = this.acceptWaits.get(t.id)
+      if (wait) wait.finish(false)
+      if (msg.reason) this.settle(t, 'failed', msg.reason)
+      else this.settle(t, 'canceled', 'The receiver declined.')
+      return
+    }
 
     if (msg.k === 'ok') {
       const ack = this.acks.get(t.id)
@@ -468,20 +591,27 @@ export class TransferManager {
 
   private handleIncoming(link: InLink, data: unknown) {
     if (typeof data === 'string') {
-      let msg: { k?: string; id?: string; name?: string; size?: number }
+      let msg: { k?: string; id?: string; name?: string; size?: number; reason?: string }
       try {
         msg = JSON.parse(data) as typeof msg
       } catch {
         return
       }
-      if (msg.k === 'file') this.beginReceive(link, msg)
-      else if (msg.k === 'done' && msg.id) this.finishReceive(link, msg.id)
+      if (msg.k === 'file') this.offerReceive(link, msg)
+      else if (msg.k === 'done' && msg.id) void this.finishReceive(link, msg.id)
       else if (msg.k === 'cancel' && msg.id) {
-        if (link.current?.id === msg.id) {
+        const current = link.current?.id === msg.id ? link.current : null
+        if (current) {
           const t = this.transfers.get(msg.id)
-          link.current.parts.length = 0
+          current.parts.length = 0
+          if (current.writer) void current.writer.abort?.().catch(() => undefined)
           link.current = null
           if (t && isActive(t.state)) this.settle(t, 'canceled', 'The sender canceled.')
+        } else if (link.pending?.id === msg.id) {
+          clearTimeout(link.pending.timer)
+          link.pending = undefined
+          const t = this.transfers.get(msg.id)
+          if (t && t.state === 'pending') this.settle(t, 'canceled', 'The sender canceled.')
         }
       }
       return
@@ -492,7 +622,17 @@ export class TransferManager {
     if (!current) return
     const bytes = new Uint8Array(data)
     current.hash.update(bytes)
-    current.parts.push(data)
+    if (current.writer) {
+      const writer = current.writer
+      const chunk = data
+      current.writes = current.writes.then(() =>
+        writer.write(chunk).catch((err) => {
+          current.writeError = err
+        }),
+      )
+    } else {
+      current.parts.push(data)
+    }
     const t = this.transfers.get(current.id)
     if (t) {
       t.bytes += data.byteLength
@@ -502,8 +642,9 @@ export class TransferManager {
     }
   }
 
-  private beginReceive(link: InLink, msg: { id?: string; name?: string; size?: number }) {
-    if (!msg.id || link.current || this.transfers.has(msg.id)) return
+  // The receiver never starts until the user approves the file.
+  private offerReceive(link: InLink, msg: { id?: string; name?: string; size?: number }) {
+    if (!msg.id || link.current || link.pending || this.transfers.has(msg.id)) return
     const t: Transfer = {
       id: msg.id,
       direction: 'receive',
@@ -511,20 +652,29 @@ export class TransferManager {
       size: Math.max(0, Number(msg.size) || 0),
       peerId: link.peerId,
       peerName: this.names.get(link.peerId) ?? 'Peer',
-      state: 'receiving',
+      state: 'pending',
       bytes: 0,
       speed: 0,
       at: Date.now(),
     }
     this.transfers.set(t.id, t)
     this.order.push(t.id)
-    this.starts.set(t.id, Date.now())
-    this.moved.set(t.id, Date.now())
-    link.current = { id: t.id, hash: new Sha256(), parts: [] }
+    const timer = setTimeout(() => this.rejectIncoming(t.id, 'Not accepted in time.', 'failed'), ACCEPT_TIMEOUT)
+    link.pending = { id: t.id, timer }
     this.emit(true)
   }
 
-  private finishReceive(link: InLink, id: string) {
+  private rejectIncoming(id: string, reason: string, state: 'failed' | 'canceled') {
+    const link = [...this.inc.values()].find((l) => l.pending?.id === id)
+    if (!link || !link.pending) return
+    clearTimeout(link.pending.timer)
+    link.pending = undefined
+    this.post(link.channel, { k: 'reject', id, reason })
+    const t = this.transfers.get(id)
+    if (t && t.state === 'pending') this.settle(t, state, reason)
+  }
+
+  private async finishReceive(link: InLink, id: string) {
     const current = link.current
     if (!current || current.id !== id) return
     const t = this.transfers.get(id)
@@ -534,7 +684,30 @@ export class TransferManager {
     t.speed = 0
     this.emit(true)
 
+    await current.writes
+    if (current.writeError) {
+      if (current.writer) await current.writer.abort?.().catch(() => undefined)
+      this.post(link.channel, { k: 'bad', id, error: 'Could not write the file to disk.' })
+      this.settle(t, 'failed', 'Could not write the file to disk.')
+      return
+    }
     t.hash = current.hash.digest()
+
+    if (current.writer) {
+      try {
+        await current.writer.close()
+      } catch {
+        this.post(link.channel, { k: 'bad', id, error: 'Could not finish writing the file.' })
+        this.settle(t, 'failed', 'Could not finish writing the file.')
+        return
+      }
+      t.bytes = t.size
+      this.post(link.channel, { k: 'ok', id, sha: t.hash })
+      this.settle(t, 'verified')
+      this.handlers.onNotice(`Saved ${t.name}`)
+      return
+    }
+
     // Force octet-stream so a peer's declared MIME type can never cause the blob URL to render in the browser.
     const blob = new Blob(current.parts, { type: 'application/octet-stream' })
     current.parts.length = 0
@@ -575,9 +748,16 @@ export class TransferManager {
   private closeIn(link: InLink) {
     if (link.closed) return
     link.closed = true
+    if (link.pending) {
+      clearTimeout(link.pending.timer)
+      const t = this.transfers.get(link.pending.id)
+      link.pending = undefined
+      if (t && t.state === 'pending') this.settle(t, 'failed', 'The direct link closed.')
+    }
     if (link.current) {
       const t = this.transfers.get(link.current.id)
       link.current.parts.length = 0
+      if (link.current.writer) void link.current.writer.abort?.().catch(() => undefined)
       link.current = null
       if (t && isActive(t.state)) this.settle(t, 'failed', 'The direct link closed.')
     }
@@ -606,6 +786,8 @@ export class TransferManager {
     const ack = this.acks.get(t.id)
     if (ack !== undefined) clearTimeout(ack)
     this.acks.delete(t.id)
+    const wait = this.acceptWaits.get(t.id)
+    if (wait) wait.finish(false)
     this.trim()
     this.emit(true)
   }

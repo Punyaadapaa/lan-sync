@@ -276,6 +276,14 @@ export function useRoom() {
     managerRef.current?.dismiss(id)
   }, [])
 
+  const acceptTransfer = useCallback((id: string) => {
+    void managerRef.current?.acceptTransfer(id)
+  }, [])
+
+  const rejectTransfer = useCallback((id: string) => {
+    managerRef.current?.rejectTransfer(id)
+  }, [])
+
   return {
     pinState,
     pin,
@@ -298,5 +306,7 @@ export function useRoom() {
     sendFiles,
     cancelTransfer,
     dismissTransfer,
+    acceptTransfer,
+    rejectTransfer,
   }
 }

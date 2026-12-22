@@ -7,14 +7,12 @@ import (
 	"time"
 )
 
-const testRoom = "room-a"
-
 func newTestDiscovery() *Discovery {
-	return New(testRoom, "self", "Host", "host", 8443)
+	return New("self", "Host", "host", 8443)
 }
 
-func announcement(room, id, name, kind string, port int) []byte {
-	b, err := json.Marshal(packet{V: packetVersion, Room: room, ID: id, Name: name, Kind: kind, Port: port})
+func announcement(id, name, kind string, port int) []byte {
+	b, err := json.Marshal(packet{V: packetVersion, ID: id, Name: name, Kind: kind, Port: port})
 	if err != nil {
 		panic(err)
 	}
@@ -23,7 +21,7 @@ func announcement(room, id, name, kind string, port int) []byte {
 
 func TestHandlePacketAddsPeer(t *testing.T) {
 	d := newTestDiscovery()
-	d.handlePacket(net.ParseIP("192.168.1.20"), announcement(testRoom, "peer-1", "Phone", "mobile", 8443))
+	d.handlePacket(net.ParseIP("192.168.1.20"), announcement("peer-1", "Phone", "mobile", 8443))
 
 	peers := d.Peers()
 	if len(peers) != 1 {
@@ -40,7 +38,7 @@ func TestHandlePacketAddsPeer(t *testing.T) {
 func TestHandlePacketUpdatesLastSeen(t *testing.T) {
 	d := newTestDiscovery()
 	src := net.ParseIP("192.168.1.20")
-	payload := announcement(testRoom, "peer-1", "Phone", "mobile", 8443)
+	payload := announcement("peer-1", "Phone", "mobile", 8443)
 
 	d.handlePacket(src, payload)
 	first := d.Peers()[0].LastSeen
@@ -61,16 +59,15 @@ func TestHandlePacketRejectsJunk(t *testing.T) {
 		src net.IP
 		raw []byte
 	}{
-		"wrong room":    {good, announcement("room-b", "peer-1", "Phone", "mobile", 8443)},
-		"own id":        {good, announcement(testRoom, "self", "Phone", "mobile", 8443)},
-		"empty id":      {good, announcement(testRoom, "", "Phone", "mobile", 8443)},
-		"bad kind":      {good, announcement(testRoom, "peer-1", "Phone", "toaster", 8443)},
-		"bad port":      {good, announcement(testRoom, "peer-1", "Phone", "mobile", 0)},
-		"long name":     {good, announcement(testRoom, "peer-1", string(make([]byte, 65)), "mobile", 8443)},
-		"bad version":   {good, []byte(`{"v":99,"room":"room-a","id":"peer-1","port":8443,"kind":"mobile"}`)},
+		"own id":        {good, announcement("self", "Phone", "mobile", 8443)},
+		"empty id":      {good, announcement("", "Phone", "mobile", 8443)},
+		"bad kind":      {good, announcement("peer-1", "Phone", "toaster", 8443)},
+		"bad port":      {good, announcement("peer-1", "Phone", "mobile", 0)},
+		"long name":     {good, announcement("peer-1", string(make([]byte, 65)), "mobile", 8443)},
+		"bad version":   {good, []byte(`{"v":99,"id":"peer-1","port":8443,"kind":"mobile"}`)},
 		"garbage":       {good, []byte(`{`)},
 		"empty payload": {good, nil},
-		"no source":     {nil, announcement(testRoom, "peer-1", "Phone", "mobile", 8443)},
+		"no source":     {nil, announcement("peer-1", "Phone", "mobile", 8443)},
 	}
 
 	for name, tc := range cases {
@@ -86,7 +83,7 @@ func TestHandlePacketRejectsJunk(t *testing.T) {
 
 func TestPruneDropsSilentPeers(t *testing.T) {
 	d := newTestDiscovery()
-	d.handlePacket(net.ParseIP("192.168.1.20"), announcement(testRoom, "peer-1", "Phone", "mobile", 8443))
+	d.handlePacket(net.ParseIP("192.168.1.20"), announcement("peer-1", "Phone", "mobile", 8443))
 
 	d.mu.Lock()
 	peer := d.peers["peer-1"]
@@ -103,8 +100,8 @@ func TestPruneDropsSilentPeers(t *testing.T) {
 func TestPeersAreSortedByName(t *testing.T) {
 	d := newTestDiscovery()
 	src := net.ParseIP("192.168.1.20")
-	d.handlePacket(src, announcement(testRoom, "b", "Tablet", "mobile", 8443))
-	d.handlePacket(src, announcement(testRoom, "a", "Laptop", "desktop", 8443))
+	d.handlePacket(src, announcement("b", "Tablet", "mobile", 8443))
+	d.handlePacket(src, announcement("a", "Laptop", "desktop", 8443))
 
 	peers := d.Peers()
 	if len(peers) != 2 || peers[0].Name != "Laptop" || peers[1].Name != "Tablet" {

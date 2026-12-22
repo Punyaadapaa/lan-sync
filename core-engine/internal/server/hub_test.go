@@ -22,6 +22,10 @@ const testPin = "4829"
 
 func testEngine(t *testing.T) (*Engine, *httptest.Server) {
 	t.Helper()
+	pairToken, err := security.GeneratePairToken(testPin)
+	if err != nil {
+		t.Fatal(err)
+	}
 	engine := New(Config{
 		Pin:       testPin,
 		RoomHash:  security.RoomHash(testPin),
@@ -29,7 +33,7 @@ func testEngine(t *testing.T) (*Engine, *httptest.Server) {
 		PeerID:    "host",
 		Kind:      "host",
 		Version:   "test",
-		PairToken: security.GeneratePairToken(testPin),
+		PairToken: pairToken,
 		Web: fstest.MapFS{
 			"index.html": &fstest.MapFile{Data: []byte("<!doctype html><title>LAN-Sync</title>")},
 		},

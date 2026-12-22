@@ -1,6 +1,12 @@
 # LAN-Sync
 # Builds the React client, then the Go engine with that client embedded.
 
+ifeq ($(OS),Windows_NT)
+EXE := .exe
+else
+EXE :=
+endif
+
 .PHONY: all build-web build-go run clean
 
 all: build-web build-go
@@ -15,7 +21,7 @@ build-web:
 
 build-go:
 	@echo "[build-go] Compiling Go core engine..."
-	cd core-engine && go build -o lansync.exe ./cmd/lansync/
+	cd core-engine && go build -o lansync$(EXE) ./cmd/lansync/
 	@echo "[build-go] Done."
 
 run:
@@ -24,7 +30,7 @@ run:
 
 clean:
 	@echo "[clean] Removing build artifacts..."
-	rm -f core-engine/lansync.exe
+	rm -f core-engine/lansync core-engine/lansync.exe
 	rm -rf web-client/node_modules
 	find core-engine/web-dist -mindepth 1 ! -name .gitkeep -delete
 	@echo "[clean] Done."

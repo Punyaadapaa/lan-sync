@@ -53,14 +53,8 @@ func RandomPin() (string, error) {
 
 // --- Pair tokens -----------------------------------------------------------
 
-// pairSalt distinguishes pair tokens from room hashes.
-const pairSalt = "lansync:pair:v1:"
-
 // pairTokenTTL is how long a pairing token is valid.
 const pairTokenTTL = 5 * time.Minute
-
-// ErrInvalidPairToken is returned when a pair token is malformed or expired.
-var ErrInvalidPairToken = errors.New("pair token is invalid or expired")
 
 // PairToken is a 128-bit random value handed out once for a single join.
 type PairToken struct {
@@ -71,21 +65,18 @@ type PairToken struct {
 }
 
 // GeneratePairToken creates a fresh token bound to the given room PIN.
-func GeneratePairToken(pin string) PairToken {
+// It fails rather than falling back to a predictable timestamp: a weak token
+// that looks valid is worse than no token.
+func GeneratePairToken(pin string) (PairToken, error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
-		// Fall back to a timestamp-based token if the RNG is broken; this is
-		// worse than failing, but a broken RNG means the whole process is lost.
-		b = make([]byte, 16)
-		for i := range b {
-			b[i] = byte(time.Now().UnixNano() >> (i * 2))
-		}
+		return PairToken{}, err
 	}
 	return PairToken{
 		Token:   hex.EncodeToString(b),
 		Room:    pin,
 		Expires: time.Now().Add(pairTokenTTL),
-	}
+	}, nil
 }
 
 // ValidatePairToken checks a token against the stored one. Single use is the
@@ -98,11 +89,4 @@ func ValidatePairToken(stored, incoming PairToken) bool {
 		return false
 	}
 	return stored.Room == incoming.Room
-}
-
-// PairTokenHash is the value announced over UDP when discovery is enabled.
-// It is NOT the token itself — the token never leaves the host.
-func PairTokenHash(token string) string {
-	sum := sha256.Sum256([]byte(pairSalt + token))
-	return hex.EncodeToString(sum[:])
 }

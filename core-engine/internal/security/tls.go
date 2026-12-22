@@ -27,9 +27,9 @@ const (
 
 // CA holds the root certificate authority and its private key.
 type CA struct {
-	Cert         *x509.Certificate
-	PrivateKey   *ecdsa.PrivateKey
-	Fingerprint  string // SHA-256 of CA public key (SPKI)
+	Cert        *x509.Certificate
+	PrivateKey  *ecdsa.PrivateKey
+	Fingerprint string // SHA-256 of CA public key (SPKI)
 }
 
 // LoadOrCreateCA loads the root CA from dir, generating one on first run.

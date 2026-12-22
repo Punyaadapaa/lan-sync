@@ -73,7 +73,10 @@ func main() {
 	selfID := randomID()
 
 	// Generate initial pair token
-	pairToken := security.GeneratePairToken(pin)
+	pairToken, err := security.GeneratePairToken(pin)
+	if err != nil {
+		log.Fatalf("pair token: %v", err)
+	}
 
 	// Determine primary LAN IP for origin/host checks
 	var primaryIP string
@@ -83,7 +86,7 @@ func main() {
 
 	var disc *discovery.Discovery
 	if port := announcePort(*httpsAddr, *httpAddr); port > 0 {
-		disc = discovery.New(roomHash, selfID, name, "host", port)
+		disc = discovery.New(selfID, name, "host", port)
 		if err := disc.Start(); err != nil {
 			log.Printf("discovery disabled: %v", err)
 			disc = nil
@@ -91,19 +94,19 @@ func main() {
 	}
 
 	engine := server.New(server.Config{
-		Pin:              pin,
-		RoomHash:         roomHash,
-		Name:             name,
-		PeerID:           selfID,
-		Kind:             "host",
-		Version:          version,
-		Web:              lansync.WebDist(),
-		Discovery:        disc,
-		PairToken:        pairToken,
-		HTTPOnly:         *httpsAddr == "",
-		PrimaryIP:        primaryIP,
-		CAFingerprint:    ca.Fingerprint,
-		CACertPath:       filepath.Join(dir, "tls", "ca.pem"),
+		Pin:           pin,
+		RoomHash:      roomHash,
+		Name:          name,
+		PeerID:        selfID,
+		Kind:          "host",
+		Version:       version,
+		Web:           lansync.WebDist(),
+		Discovery:     disc,
+		PairToken:     pairToken,
+		HTTPOnly:      *httpsAddr == "",
+		PrimaryIP:     primaryIP,
+		CAFingerprint: ca.Fingerprint,
+		CACertPath:    filepath.Join(dir, "tls", "ca.pem"),
 	})
 	handler := engine.Handler()
 

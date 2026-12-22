@@ -404,6 +404,8 @@ export default function App() {
                 onDrop={sendToPeer}
                 onCancel={room.cancelTransfer}
                 onDismiss={room.dismissTransfer}
+                onAccept={room.acceptTransfer}
+                onReject={room.rejectTransfer}
               />
             </div>
             {/* ClipboardBox */}

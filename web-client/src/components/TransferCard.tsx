@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
 import { formatBytes, formatSpeed } from '@/lib/format'
-import { isActive, transferPercent, type Transfer } from '@/lib/transfer'
+import { BLOB_MAX_BYTES, isActive, supportsDiskStreaming, transferPercent, type Transfer } from '@/lib/transfer'
 
 export default function TransferCard({
   transfers,
@@ -14,6 +14,8 @@ export default function TransferCard({
   onDrop,
   onCancel,
   onDismiss,
+  onAccept,
+  onReject,
 }: {
   transfers: Transfer[]
   targetName?: string
@@ -22,6 +24,8 @@ export default function TransferCard({
   onDrop: (files: File[]) => void
   onCancel: (id: string) => void
   onDismiss: (id: string) => void
+  onAccept: (id: string) => void
+  onReject: (id: string) => void
 }) {
   const [dragging, setDragging] = useState(false)
   const dragDepth = useRef(0)
@@ -56,6 +60,7 @@ export default function TransferCard({
   }
 
   const meta = (t: Transfer) => {
+    if (t.state === 'pending') return 'Waiting for your approval'
     if (t.state === 'queued') return 'Waiting for the direct link'
     if (t.state === 'connecting') return 'Opening the direct link'
     if (t.state === 'verifying') return 'Verifying SHA-256 checksum'
@@ -104,14 +109,16 @@ export default function TransferCard({
                 <span className="font-mono text-[13px] font-medium text-[var(--accent-text)]">
                   {transferPercent(current)}%
                 </span>
-                <button
-                  type="button"
-                  onClick={() => onCancel(current.id)}
-                  aria-label={`Cancel ${current.name}`}
-                  className="size-6 inline-flex items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--raised)] hover:text-[var(--primary)] transition-colors cursor-pointer"
-                >
-                  <X className="size-3.5" />
-                </button>
+                {current.state !== 'pending' && (
+                  <button
+                    type="button"
+                    onClick={() => onCancel(current.id)}
+                    aria-label={`Cancel ${current.name}`}
+                    className="size-6 inline-flex items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--raised)] hover:text-[var(--primary)] transition-colors cursor-pointer"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -128,6 +135,34 @@ export default function TransferCard({
               <span className="truncate">{meta(current)}</span>
               <span className="shrink-0">{formatBytes(current.size)}</span>
             </div>
+
+            {current.state === 'pending' && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2.5">
+                <p className="text-[11px] text-[var(--secondary)]">
+                  {supportsDiskStreaming()
+                    ? 'You will choose where to save it.'
+                    : `Buffered in browser memory, max ${Math.round(BLOB_MAX_BYTES / (1024 * 1024))} MB.`}
+                </p>
+                <div className="flex gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onReject(current.id)}
+                    className="h-7 rounded-[8px] border border-[var(--border)] px-2.5 text-[11px] font-medium text-[var(--primary)] hover:bg-[var(--raised)]"
+                  >
+                    Decline
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => onAccept(current.id)}
+                    className="h-7 rounded-[8px] bg-[var(--primary)] px-2.5 text-[11px] font-medium text-[var(--canvas)] hover:opacity-90"
+                  >
+                    Accept
+                  </Button>
+                </div>
+              </div>
+            )}
 
             {active.length > 1 && (
               <p className="mt-2 border-t border-[var(--border)] pt-2 text-[11px] text-[var(--muted)]">
