@@ -14,3 +14,6 @@ Thumbs.db
 
 # Runtime and test data
 .test-data*/
+
+# Local build output
+dist/

@@ -28,6 +28,7 @@ import (
 type Config struct {
 	Pin           string
 	RoomHash      string
+	PinFile       string // where the PIN is persisted; required for rotation
 	Name          string
 	PeerID        string
 	Kind          string
@@ -43,11 +44,16 @@ type Config struct {
 
 // Engine holds one room for the lifetime of the process.
 type Engine struct {
-	cfg       Config
-	hub       *hub
-	started   time.Time
-	pinRL     *pinRateLimiter
-	pairMu    sync.Mutex
+	cfg     Config
+	hub     *hub
+	started time.Time
+	pinRL   *pinRateLimiter
+	// roomMu guards pin, roomHash and the pair token. join holds it across
+	// credential check and hub.add so a rotation cannot miss a racing join.
+	rotateMu  sync.Mutex
+	roomMu    sync.RWMutex
+	pin       string
+	roomHash  string
 	pairToken security.PairToken
 	pairUsed  bool
 }
@@ -58,14 +64,18 @@ func New(cfg Config) *Engine {
 	if cfg.Kind == "" {
 		cfg.Kind = "host"
 	}
-	e := &Engine{
+	if cfg.RoomHash == "" && cfg.Pin != "" {
+		cfg.RoomHash = security.RoomHash(cfg.Pin)
+	}
+	return &Engine{
 		cfg:       cfg,
 		hub:       newHub(),
 		started:   time.Now(),
 		pinRL:     newPinRateLimiter(),
+		pin:       cfg.Pin,
+		roomHash:  cfg.RoomHash,
 		pairToken: cfg.PairToken,
 	}
-	return e
 }
 
 // Handler returns the full HTTP surface, ready for http.Server.
@@ -73,6 +83,7 @@ func (e *Engine) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", e.handleHealth)
 	mux.HandleFunc("GET /api/room", e.handleRoom)
+	mux.HandleFunc("POST /api/room/rotate-pin", e.handleRotatePin)
 	mux.HandleFunc("GET /api/pair", e.handlePair)
 	mux.HandleFunc("GET /api/ca-fingerprint", e.handleCAFingerprint)
 	mux.HandleFunc("GET /api/ca.crt", e.handleCACert)
@@ -166,12 +177,12 @@ func (e *Engine) handleRoom(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	body := map[string]string{"pin": e.cfg.Pin}
-	e.pairMu.Lock()
+	e.roomMu.RLock()
+	body := map[string]string{"pin": e.pin}
 	if e.pairToken.Token != "" && !e.pairUsed {
 		body["pair"] = e.pairToken.Token
 	}
-	e.pairMu.Unlock()
+	e.roomMu.RUnlock()
 	if ip := lan.PrimaryIPv4(); ip != nil {
 		body["primary"] = ip.String()
 	}
@@ -187,21 +198,80 @@ func (e *Engine) handlePair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	token, err := security.GeneratePairToken(e.cfg.Pin)
+	e.rotateMu.Lock()
+	defer e.rotateMu.Unlock()
+	currentPin := e.currentPin()
+	token, err := security.GeneratePairToken(currentPin)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not generate pair token"})
 		return
 	}
-	e.pairMu.Lock()
+	e.roomMu.Lock()
 	e.pairToken = token
 	e.pairUsed = false
-	e.pairMu.Unlock()
+	e.roomMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]string{
 		"token": token.Token,
 	})
 }
 
-// handleCAFingerprint returns the CA's SPKI fingerprint for certificate pinning.
+// handleRotatePin replaces the room PIN on the host machine, invalidates the
+// pair token and disconnects every peer so they must authenticate again.
+func (e *Engine) handleRotatePin(w http.ResponseWriter, r *http.Request) {
+	if !isLocalRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "the room PIN can only be rotated on the host device",
+		})
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" && !e.isAllowedOrigin(origin) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "origin not allowed"})
+		return
+	}
+	if e.cfg.PinFile == "" {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "PIN file is not configured; the old PIN is still active",
+		})
+		return
+	}
+
+	e.rotateMu.Lock()
+	defer e.rotateMu.Unlock()
+
+	newPin, err := security.RandomPin()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not generate a new PIN"})
+		return
+	}
+	// Persist first: a failed write leaves the old PIN active in memory.
+	if err := security.SavePin(e.cfg.PinFile, newPin); err != nil {
+		log.Printf("rotate pin: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "could not save the new PIN; the old PIN is still active",
+		})
+		return
+	}
+
+	e.roomMu.Lock()
+	e.pin = newPin
+	e.roomHash = security.RoomHash(newPin)
+	e.pairToken = security.PairToken{}
+	e.pairUsed = false
+	// Disconnect inside the lock so no peer joining with the new PIN yet is hit.
+	for _, p := range e.hub.list() {
+		p.close()
+	}
+	e.roomMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]string{"pin": newPin})
+}
+
+func (e *Engine) currentPin() string {
+	e.roomMu.RLock()
+	defer e.roomMu.RUnlock()
+	return e.pin
+}
+
+// handleCAFingerprint returns the CA certificate's SHA-256 fingerprint.
 // Public endpoint - no auth required, used by clients to verify server identity.
 func (e *Engine) handleCAFingerprint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
@@ -392,15 +462,20 @@ func (e *Engine) join(p *peer) error {
 			}
 		}
 
-		if !e.checkRoom(msg.Room, msg.Pair) {
+		// Hold roomMu from credential check through hub.add so a PIN rotation
+		// cannot finish between the two and leave a peer joined with old creds.
+		e.roomMu.Lock()
+		if !e.checkRoomLocked(msg.Room, msg.Pair) {
+			e.roomMu.Unlock()
 			attempt++
-			if !usedPair {
+			if msg.Pair == "" {
 				e.pinRL.recordFailure(clientIP)
 			}
 			p.writeInline(errorMessage("bad_room", "room PIN or pair token does not match"))
 			continue
 		}
 		if !validPeerID(msg.PeerID) {
+			e.roomMu.Unlock()
 			attempt++
 			p.writeInline(errorMessage("bad_peer_id", "peerId must be 1-64 characters of a-z, A-Z, 0-9, - or _"))
 			continue
@@ -411,10 +486,12 @@ func (e *Engine) join(p *peer) error {
 		p.kind = normalizeKind(msg.Kind)
 
 		if err := e.hub.add(p); err != nil {
+			e.roomMu.Unlock()
 			attempt++
 			p.writeInline(errorMessage("peer_exists", "another device already uses that id"))
 			continue
 		}
+		e.roomMu.Unlock()
 
 		_ = p.conn.SetReadDeadline(time.Time{})
 
@@ -487,22 +564,21 @@ func (e *Engine) readLoop(p *peer) {
 	}
 }
 
-func (e *Engine) checkRoom(room, pair string) bool {
-	// First try pair token (single-use, TTL protected)
+// checkRoomLocked compares hello credentials. Caller must hold roomMu for
+// writing because a successful pair token consumes it.
+func (e *Engine) checkRoomLocked(room, pair string) bool {
 	if pair != "" {
-		e.pairMu.Lock()
-		defer e.pairMu.Unlock()
-		if !e.pairUsed {
-			incoming := security.PairToken{Token: pair, Room: e.cfg.Pin}
-			if security.ValidatePairToken(e.pairToken, incoming) {
-				e.pairUsed = true
-				return true
-			}
+		if e.pairUsed {
+			return false
+		}
+		incoming := security.PairToken{Token: pair, Room: e.pin}
+		if security.ValidatePairToken(e.pairToken, incoming) {
+			e.pairUsed = true
+			return true
 		}
 		return false
 	}
 
-	// Fall back to PIN/room hash
 	room = strings.TrimSpace(room)
 	if room == "" {
 		return false
@@ -510,7 +586,7 @@ func (e *Engine) checkRoom(room, pair string) bool {
 	if pin, err := security.NormalizePin(room); err == nil {
 		room = security.RoomHash(pin)
 	}
-	return subtle.ConstantTimeCompare([]byte(strings.ToLower(room)), []byte(e.cfg.RoomHash)) == 1
+	return subtle.ConstantTimeCompare([]byte(strings.ToLower(room)), []byte(e.roomHash)) == 1
 }
 
 // isLocalRequest reports whether the request came from a local interface IP.

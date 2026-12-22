@@ -36,6 +36,21 @@ export async function fetchRoomPin(): Promise<RoomInfo | null> {
   return body.pin ? { pin: body.pin, primary: body.primary, pair: body.pair } : null
 }
 
+// Rotate the room PIN from the host machine. Every peer is disconnected and
+// the old PIN and pair token stop working immediately.
+export async function rotatePin(): Promise<string> {
+  const res = await fetch('/api/room/rotate-pin', { cache: 'no-store', method: 'POST' })
+  let body: { pin?: string; error?: string } = {}
+  try {
+    body = (await res.json()) as { pin?: string; error?: string }
+  } catch {
+    // Non-JSON error body falls through to the status message below.
+  }
+  if (!res.ok) throw new Error(body.error || `POST /api/room/rotate-pin: ${res.status}`)
+  if (!body.pin || !/^\d{4,8}$/.test(body.pin)) throw new Error('No valid PIN in response')
+  return body.pin
+}
+
 // Fetch a new one-time pairing token from the engine (host only).
 export async function fetchPairToken(): Promise<string> {
   const res = await fetch('/api/pair', { cache: 'no-store', method: 'GET' })

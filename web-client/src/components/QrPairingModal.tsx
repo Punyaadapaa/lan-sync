@@ -11,18 +11,7 @@ import {
 } from '@/components/ui/dialog'
 import QrCode from '@/components/QrCode'
 import { copyText } from '@/lib/utils'
-
-const ipv4 = /^\d{1,3}(\.\d{1,3}){3}$/
-const privateLan = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
-
-function pairingOrigin(primaryIp: string | null): string {
-  const { hostname, protocol, port } = window.location
-  const loopback =
-    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]'
-  const offLan = ipv4.test(hostname) && !privateLan.test(hostname)
-  if (!primaryIp || (!loopback && !offLan)) return window.location.origin
-  return `${protocol}//${primaryIp}${port ? `:${port}` : ''}`
-}
+import { pairingOrigin } from '@/lib/room'
 
 export default function QrPairingModal({
   pin,

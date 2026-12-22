@@ -29,7 +29,7 @@ const (
 type CA struct {
 	Cert        *x509.Certificate
 	PrivateKey  *ecdsa.PrivateKey
-	Fingerprint string // SHA-256 of CA public key (SPKI)
+	Fingerprint string // SHA-256 of the DER-encoded CA certificate
 }
 
 // LoadOrCreateCA loads the root CA from dir, generating one on first run.
@@ -174,14 +174,11 @@ func IssueLeafCert(ca *CA) (*tls.Certificate, error) {
 	return &cert, nil
 }
 
-// certFingerprint returns the SHA-256 of the certificate's SPKI (Subject Public Key Info).
-// This is the value used for certificate pinning.
+// certFingerprint returns the SHA-256 of the DER-encoded CA certificate. This
+// matches the SHA-256 fingerprint shown by browsers and OS certificate stores,
+// so a user can compare it on another device before trusting the CA.
 func certFingerprint(cert *x509.Certificate) string {
-	spki, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
-	if err != nil {
-		panic("tls: failed to marshal SPKI: " + err.Error())
-	}
-	sum := sha256.Sum256(spki)
+	sum := sha256.Sum256(cert.Raw)
 	return hex.EncodeToString(sum[:])
 }
 

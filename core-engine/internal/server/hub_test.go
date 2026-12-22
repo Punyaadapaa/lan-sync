@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -29,6 +30,7 @@ func testEngine(t *testing.T) (*Engine, *httptest.Server) {
 	engine := New(Config{
 		Pin:       testPin,
 		RoomHash:  security.RoomHash(testPin),
+		PinFile:   filepath.Join(t.TempDir(), "pin"),
 		Name:      "Host",
 		PeerID:    "host",
 		Kind:      "host",

@@ -9,6 +9,7 @@ import {
   Radio,
   Sun,
   ShieldAlert,
+  ShieldCheck,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -19,6 +20,7 @@ import Telemetry from './components/Telemetry'
 import TransferCard from './components/TransferCard'
 import ClipboardBox from './components/ClipboardBox'
 import QrPairingModal from './components/QrPairingModal'
+import RoomSecurityModal from './components/RoomSecurityModal'
 import PinGate from './components/PinGate'
 import { useRoom } from './hooks/useRoom'
 import { isActive, transferPercent } from './lib/transfer'
@@ -72,6 +74,7 @@ export function SecurityStatus({
 export default function App() {
   const room = useRoom()
   const [showQr, setShowQr] = useState(false)
+  const [showSecurity, setShowSecurity] = useState(false)
   const [dark, setDark] = useState(false)
   const [selectedId, setSelectedId] = useState<string>()
   const [mobileTab, setMobileTab] = useState<'radar' | 'devices' | 'transfer' | 'clipboard'>('radar')
@@ -281,6 +284,23 @@ export default function App() {
                 <TooltipContent>Pair device (PIN / link)</TooltipContent>
               </Tooltip>
 
+              {/* Host-only Room Security (PIN rotation + CA fingerprint) */}
+              {room.isLocal && room.pin && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={() => setShowSecurity(true)}
+                      aria-label="Room security"
+                      className="size-9 sm:size-10 rounded-[10px] sm:rounded-[12px] border border-[var(--border)] bg-[var(--surface)] text-[var(--secondary)] hover:bg-[var(--raised)] hover:text-[var(--primary)] inline-flex items-center justify-center shadow-xs transition-all cursor-pointer shrink-0"
+                    >
+                      <ShieldCheck className="size-4 sm:size-4.5" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>Room security (host only)</TooltipContent>
+                </Tooltip>
+              )}
+
               {/* Theme Toggle Button */}
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -452,6 +472,16 @@ export default function App() {
           peers={room.peers.length}
           onClose={() => setShowQr(false)}
           onRefreshToken={refreshPairToken}
+        />
+      )}
+
+      {/* Host-only security modal: PIN rotation and CA fingerprint */}
+      {showSecurity && room.isLocal && room.pin && (
+        <RoomSecurityModal
+          pin={room.pin}
+          primaryIp={room.primaryIp}
+          onClose={() => setShowSecurity(false)}
+          onRotate={room.rotatePin}
         />
       )}
 

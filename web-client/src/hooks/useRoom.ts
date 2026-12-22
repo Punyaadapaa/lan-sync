@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { fetchPeers, fetchRoomPin, fetchCAFingerprint, type PeerInfo } from '@/lib/api'
+import { fetchPeers, fetchRoomPin, fetchCAFingerprint, rotatePin as rotateHostPin, type PeerInfo } from '@/lib/api'
 import {
   RoomSocket,
   clipBytes,
@@ -284,6 +284,19 @@ export function useRoom() {
     managerRef.current?.rejectTransfer(id)
   }, [])
 
+  // Host-only: the server persists the new PIN and kicks every peer, then the
+  // socket effect reconnects this page with the new credential.
+  const rotatePin = useCallback(async (): Promise<string> => {
+    const next = await rotateHostPin()
+    setPair(null)
+    setPinError(null)
+    setPeers([])
+    setPin(next)
+    setPinState('ready')
+    setStatus('connecting')
+    return next
+  }, [])
+
   return {
     pinState,
     pin,
@@ -308,5 +321,6 @@ export function useRoom() {
     dismissTransfer,
     acceptTransfer,
     rejectTransfer,
+    rotatePin,
   }
 }
