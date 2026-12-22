@@ -140,13 +140,11 @@ test('offer rate limiter is 5 per minute per peer with a fake clock', () => {
   assert.equal(rl.allow('p1'), false, 'new window budget is 5 again')
 })
 
-test('validateBatchOffer checks count, paths, duplicates and totals', () => {
+test('validateBatchOffer checks count, paths, duplicates, hashes and totals', () => {
+  const file = (path: string, size: number) => ({ path, size, sha256: HASH_A, blockSize: BLOCK_SIZE, blocks: blockCountFor(size) })
   const ok = validateBatchOffer({
     batchId: 'b1',
-    files: [
-      { path: 'a.txt', size: 1 },
-      { path: 'dir/b.txt', size: 2 },
-    ],
+    files: [file('a.txt', 1), file('dir/b.txt', 2)],
     dirs: ['empty'],
     totalSize: 3,
   })
@@ -158,23 +156,24 @@ test('validateBatchOffer checks count, paths, duplicates and totals', () => {
 
   const bads: unknown[] = [
     null,
-    { batchId: '', files: [{ path: 'a', size: 0 }] },
+    { batchId: '', files: [file('a', 0)] },
     { batchId: 'b', files: [] },
-    { batchId: 'b', files: new Array(MAX_BATCH_FILES + 1).fill({ path: 'a', size: 0 }) },
+    { batchId: 'b', files: new Array(MAX_BATCH_FILES + 1).fill(file('a', 0)) },
+    { batchId: 'b', files: [file('a', 0), file('A', 0)] },
+    { batchId: 'b', files: [{ ...file('a', 0), path: '../a' }] },
+    { batchId: 'b', files: [{ ...file('a', 0), size: -1 }] },
+    { batchId: 'b', files: [{ ...file('a', 0), sha256: 'nope' }] },
+    { batchId: 'b', files: [{ ...file('a', 0), blocks: 1 }] },
+    { batchId: 'b', files: [{ ...file('a', 0), blockSize: 1 }] },
+    { batchId: 'b', files: [file('a', 1)], totalSize: 2 },
+    { batchId: 'b', files: [file('a', Number.MAX_SAFE_INTEGER), file('b', 10)] },
+    { batchId: 'b', files: [file('a', 0)], dirs: ['../x'] },
+    { batchId: 'b', files: [file('a', 0)], dirs: Array(2001).fill('x') },
     {
       batchId: 'b',
-      files: [
-        { path: 'a', size: 0 },
-        { path: 'A', size: 0 },
-      ],
+      files: [file('x'.repeat(255), 0)],
+      dirs: Array.from({ length: 2000 }, (_, i) => `${String(i).padStart(4, '0')}/${'y'.repeat(250)}`),
     },
-    { batchId: 'b', files: [{ path: '../a', size: 0 }] },
-    { batchId: 'b', files: [{ path: 'a', size: -1 }] },
-    { batchId: 'b', files: [{ path: 'a', size: 1 }], totalSize: 2 },
-    { batchId: 'b', files: [{ path: 'a', size: Number.MAX_SAFE_INTEGER }, { path: 'b', size: 10 }] },
-    { batchId: 'b', files: [{ path: 'a', size: 0 }], dirs: ['../x'] },
-    { batchId: 'b', files: [{ path: 'a', size: 0 }], dirs: Array(2001).fill('x') },
-    { batchId: 'b', files: [{ path: 'x'.repeat(255), size: 0 }], dirs: Array.from({ length: 2000 }, (_, i) => `${String(i).padStart(4, '0')}/${'y'.repeat(250)}`) },
   ]
   for (const raw of bads) assert.ok('error' in validateBatchOffer(raw), JSON.stringify(raw).slice(0, 80))
 })

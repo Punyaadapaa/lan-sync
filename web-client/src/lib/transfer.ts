@@ -1,7 +1,8 @@
-import { Sha256 } from './sha256'
+import { Sha256 } from './sha256.ts'
 import {
   BLOCK_SIZE,
   HASH_CHUNK,
+  MAX_BATCH_FILES,
   MAX_ACTIVE_PER_PEER,
   PROTOCOL_VERSION,
   acceptBlock,
@@ -17,33 +18,40 @@ import {
   validateBlockHashes,
   validateBitmap,
   validateFileOffer,
+  validateBatchOffer,
   isExpired,
   validateRuns,
+  type BatchFileEntry,
   type BlockBitmap,
+  type BlockRun,
   type FileOffer,
-} from './transferProtocol'
+} from './transferProtocol.ts'
 import {
   PartialWriter,
   canResume,
   clearPartialMeta,
   createOpfsPartial,
   ensurePermission,
+  fileInDir,
   getOpfsPartial,
   getPartial,
+  hasDirectoryPicker,
   listPartials,
   partialBackend,
+  pickDirectory,
   pickSaveHandle,
   purgeExpiredPartials,
   removeOpfsPartial,
   removePartial,
   savePartial,
   truncateHandle,
+  type DirHandleLike,
   type FileHandleLike,
   type PartialRecord,
   type WritableStreamLike,
-} from './partials'
-import { hashBlob, hashBlobRange, hashFile } from './manifest'
-import { partialName, stripPartSuffix } from './paths'
+} from './partials.ts'
+import { hashBlob, hashBlobRange, hashFile, type FileManifest } from './manifest.ts'
+import { partialName, sanitizeRelativePath, splitPath, stripPartSuffix, uniqueName } from './paths.ts'
 
 export const CHUNK_SIZE = 64 * 1024
 // Max bytes queued in the DataChannel before we wait for the buffer to drain.
@@ -87,6 +95,17 @@ export interface ResumeInfo {
   updatedAt: number
 }
 
+export interface BatchSummary {
+  id: string
+  count: number
+  names: string[]
+  totalSize: number
+  dirs: number
+  done: number
+  failed: number
+  skipped: number
+}
+
 export interface Transfer {
   id: string
   direction: TransferDirection
@@ -106,6 +125,7 @@ export interface Transfer {
   resume?: ResumeInfo
   savedPercent?: number
   opfsName?: string
+  batch?: BatchSummary
 }
 
 export function isActive(state: TransferState): boolean {
@@ -151,6 +171,31 @@ interface Job {
   file: File
   path?: string
   batchId?: string
+}
+
+interface OutBatch {
+  id: string
+  peerId: string
+  jobs: Job[]
+  manifests: Map<string, FileManifest>
+  dirs: string[]
+  sent: boolean
+}
+
+interface InBatch {
+  id: string
+  peerId: string
+  sender: string
+  files: BatchFileEntry[]
+  dirs: string[]
+  totalSize: number
+  dir: DirHandleLike | null
+  resume: boolean
+  expected: number
+  done: number
+  failed: number
+  skipped: number
+  failedIds: string[]
 }
 
 interface OutLink {
@@ -202,10 +247,11 @@ type InCurrent = InCurrentV2 | InCurrentLegacy
 
 interface InPending {
   id: string
-  timer: ReturnType<typeof setTimeout>
+  timer?: ReturnType<typeof setTimeout>
   legacy: boolean
   offer?: FileOffer
   resume?: PartialRecord
+  batch?: { batchId: string; files: BatchFileEntry[]; dirs: string[]; totalSize: number }
 }
 
 interface InLink {
@@ -241,10 +287,13 @@ export class TransferManager {
   private readonly starts = new Map<string, number>()
   // Timestamp of the last byte moved; used by the stall watchdog.
   private readonly moved = new Map<string, number>()
-  private readonly acks = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly acks = new Map<string, { finish: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }>()
   private readonly acceptWaits = new Map<string, { finish: (ok: boolean) => void; timer: ReturnType<typeof setTimeout> }>()
   private readonly needWaits = new Map<string, { finish: (runs: [number, number][] | null) => void; timer: ReturnType<typeof setTimeout> }>()
   private readonly blockWaits = new Map<string, { index: number; finish: (ok: 'ok' | 'miss' | 'fail') => void; timer: ReturnType<typeof setTimeout> }>()
+  private readonly batchWaits = new Map<string, { finish: (ok: boolean, reason?: string) => void; timer: ReturnType<typeof setTimeout> }>()
+  private readonly outBatches = new Map<string, OutBatch>()
+  private readonly inBatches = new Map<string, InBatch>()
   private readonly names = new Map<string, string>()
   private readonly deviceIds = new Map<string, string>()
   private readonly caps = new Map<string, Set<string>>()
@@ -298,7 +347,7 @@ export class TransferManager {
     return this.caps.get(peerId)?.has(cap) ?? false
   }
 
-  sendFiles(peerId: string, files: File[], paths?: (string | undefined)[]): string | null {
+  sendFiles(peerId: string, files: File[], paths?: (string | undefined)[], dirs?: string[]): string | null {
     if (!this.running) return 'The room link is closed.'
     if (!this.names.has(peerId)) return 'That device has left the room.'
     if (!files.length) return 'No files selected.'
@@ -311,6 +360,12 @@ export class TransferManager {
       return 'This browser cannot open a direct link.'
     }
 
+    const withBatch = files.length > 1 && this.peerSupports(peerId, 'batch')
+    const batch: OutBatch | null = withBatch
+      ? { id: randomId(), peerId, jobs: [], manifests: new Map(), dirs: dirs ?? [], sent: false }
+      : null
+    if (batch) this.outBatches.set(batch.id, batch)
+
     for (let i = 0; i < files.length; i++) {
       const file = files[i]
       const id = randomId()
@@ -319,6 +374,7 @@ export class TransferManager {
         direction: 'send',
         name: file.name || 'file',
         path: paths?.[i],
+        batchId: batch?.id,
         size: file.size,
         peerId,
         peerName: this.names.get(peerId) ?? 'Peer',
@@ -329,7 +385,9 @@ export class TransferManager {
       }
       this.transfers.set(id, transfer)
       this.order.push(id)
-      link.queue.push({ id, file, path: paths?.[i] })
+      const job: Job = { id, file, path: paths?.[i], batchId: batch?.id }
+      batch?.jobs.push(job)
+      link.queue.push(job)
     }
 
     this.emit(true)
@@ -401,8 +459,18 @@ export class TransferManager {
     this.running = false
     clearInterval(this.watchdog)
     if (this.emitTimer !== undefined) clearTimeout(this.emitTimer)
-    for (const timer of this.acks.values()) clearTimeout(timer)
+    for (const ack of this.acks.values()) {
+      clearTimeout(ack.timer)
+      ack.finish(false)
+    }
     this.acks.clear()
+    for (const wait of this.batchWaits.values()) {
+      clearTimeout(wait.timer)
+      wait.finish(false)
+    }
+    this.batchWaits.clear()
+    this.outBatches.clear()
+    this.inBatches.clear()
     for (const wait of this.acceptWaits.values()) {
       clearTimeout(wait.timer)
       wait.finish(false)
@@ -555,19 +623,28 @@ export class TransferManager {
     t.speed = 0
     this.post(channel, { k: 'done', id: t.id })
     this.emit(true)
-    this.armAck(t)
+    const ok = await this.waitAck(t)
+    if (!ok && isActive(t.state)) this.settle(t, 'failed', 'No checksum reply from the receiver.')
   }
 
   private async sendOneV2(link: OutLink, job: Job, t: Transfer) {
     const channel = link.channel
-    t.state = 'preparing'
-    this.emit(true)
-    let manifest
-    try {
-      manifest = await hashFile(job.file, BLOCK_SIZE)
-    } catch {
-      this.settle(t, 'failed', 'Could not read the file from disk.')
-      return
+    let manifest: FileManifest
+    if (job.batchId) {
+      const ok = await this.ensureBatch(link, job.batchId)
+      if (!ok || this.halted(t)) return
+      const prepared = this.outBatches.get(job.batchId)?.manifests.get(job.id)
+      if (!prepared) return
+      manifest = prepared
+    } else {
+      t.state = 'preparing'
+      this.emit(true)
+      try {
+        manifest = await hashFile(job.file, BLOCK_SIZE)
+      } catch {
+        this.settle(t, 'failed', 'Could not read the file from disk.')
+        return
+      }
     }
     if (this.halted(t) || channel.readyState !== 'open') return
     t.hash = manifest.sha256
@@ -583,6 +660,7 @@ export class TransferManager {
       protocolVersion: PROTOCOL_VERSION,
       transferId: t.id,
       sender,
+      batchId: job.batchId,
       name: t.name,
       path: job.path,
       size: job.file.size,
@@ -630,7 +708,8 @@ export class TransferManager {
     t.speed = 0
     this.post(channel, { k: 'done', id: t.id, sha256: manifest.sha256 })
     this.emit(true)
-    this.armAck(t)
+    const ok = await this.waitAck(t)
+    if (!ok && isActive(t.state)) this.settle(t, 'failed', 'No checksum reply from the receiver.')
   }
 
   private async sendBlock(link: OutLink, file: File, t: Transfer, blockSize: number, index: number) {
@@ -661,15 +740,106 @@ export class TransferManager {
     this.post(channel, { k: 'block-end', id: t.id, index })
   }
 
-  private armAck(t: Transfer) {
-    this.acks.set(
-      t.id,
-      setTimeout(() => {
+  // Waits for the receiver's final ok/bad before the next file starts, so a
+  // slow full-file hash on the receiver never makes it drop the next offer.
+  private waitAck(t: Transfer): Promise<boolean> {
+    return new Promise((resolve) => {
+      const finish = (ok: boolean) => {
+        const entry = this.acks.get(t.id)
+        if (!entry || entry.finish !== finish) return
         this.acks.delete(t.id)
-        const current = this.transfers.get(t.id)
-        if (current?.state === 'verifying') this.settle(current, 'failed', 'No checksum reply from the receiver.')
-      }, ACK_TIMEOUT),
-    )
+        clearTimeout(entry.timer)
+        resolve(ok)
+      }
+      const timer = setTimeout(() => {
+        if (!this.acks.has(t.id)) return
+        this.acks.delete(t.id)
+        resolve(false)
+      }, ACK_TIMEOUT)
+      this.acks.set(t.id, { finish, timer })
+    })
+  }
+
+  // Hashes every file of a batch, then sends ONE offer for the whole batch.
+  // Returns false when the receiver declined or the batch is invalid.
+  private async ensureBatch(link: OutLink, batchId: string): Promise<boolean> {
+    const batch = this.outBatches.get(batchId)
+    if (!batch || batch.sent) return true
+    batch.sent = true
+    const used = new Set<string>()
+    const entries: BatchFileEntry[] = []
+    let total = 0
+    for (const job of batch.jobs) {
+      const t = this.transfers.get(job.id)
+      if (!t || !isActive(t.state)) continue
+      t.state = 'preparing'
+      this.emit(true)
+      let manifest: FileManifest
+      try {
+        manifest = await hashFile(job.file, BLOCK_SIZE)
+      } catch {
+        this.settle(t, 'failed', 'Could not read the files from disk.')
+        this.finishBatch(batchId, 'canceled', 'Batch canceled.')
+        return false
+      }
+      batch.manifests.set(job.id, manifest)
+      const check = sanitizeRelativePath(job.path ?? (job.file.name || 'file'))
+      const fallback = sanitizeRelativePath(job.file.name || 'file')
+      let path = check.ok ? check.path : fallback.ok ? fallback.path : 'file'
+      while (used.has(path.toLowerCase())) path = uniqueName(path, (name) => used.has(name.toLowerCase()))
+      used.add(path.toLowerCase())
+      job.path = path
+      t.path = path
+      t.name = splitPath(path).name
+      total += job.file.size
+      entries.push({ path, size: job.file.size, sha256: manifest.sha256, blockSize: manifest.blockSize, blocks: manifest.blocks })
+    }
+    const validated = validateBatchOffer({ batchId, files: entries, dirs: batch.dirs, totalSize: total })
+    if ('error' in validated) {
+      this.finishBatch(batchId, 'failed', `Batch rejected by the sender: ${validated.error}`)
+      return false
+    }
+    this.post(link.channel, { k: 'batch', batchId, files: entries, dirs: batch.dirs, totalSize: total })
+    const accepted = await this.waitBatch(batchId)
+    if (!accepted) return false
+    return true
+  }
+
+  private waitBatch(batchId: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      const finish = (ok: boolean) => {
+        const entry = this.batchWaits.get(batchId)
+        if (!entry || entry.finish !== finish) return
+        this.batchWaits.delete(batchId)
+        clearTimeout(entry.timer)
+        resolve(ok)
+      }
+      const timer = setTimeout(() => {
+        if (!this.batchWaits.has(batchId)) return
+        this.batchWaits.delete(batchId)
+        this.finishBatch(batchId, 'failed', 'The receiver did not respond.')
+        resolve(false)
+      }, ACCEPT_TIMEOUT)
+      this.batchWaits.set(batchId, { finish, timer })
+    })
+  }
+
+  private finishBatch(batchId: string, state: 'failed' | 'canceled', error: string) {
+    const batch = this.outBatches.get(batchId)
+    if (!batch) return
+    this.outBatches.delete(batchId)
+    const link = this.outByPeer.get(batch.peerId)
+    for (const job of batch.jobs) {
+      if (link) link.queue = link.queue.filter((item) => item.id !== job.id)
+      const t = this.transfers.get(job.id)
+      if (t && isActive(t.state)) this.settle(t, state, error)
+    }
+    const wait = this.batchWaits.get(batchId)
+    if (wait) {
+      clearTimeout(wait.timer)
+      this.batchWaits.delete(batchId)
+      wait.finish(false)
+    }
   }
 
   // The sender waits here until the receiver accepts or declines the file.
@@ -763,9 +933,32 @@ export class TransferManager {
     } catch {
       return
     }
+    // Batch-level replies carry the batch id, which is not a transfer on this side.
+    if (this.batchWaits.has(msg.id ?? '')) {
+      const batchId = msg.id as string
+      if (msg.k === 'accept') this.batchWaits.get(batchId)?.finish(true)
+      else if (msg.k === 'reject') this.finishBatch(batchId, 'failed', msg.reason || 'The receiver declined the batch.')
+      return
+    }
     const t = msg.id ? this.transfers.get(msg.id) : undefined
     if (!t || t.direction !== 'send' || t.peerId !== peerId) return
 
+    if (msg.k === 'retry') {
+      for (const batch of this.outBatches.values()) {
+        const job = batch.jobs.find((item) => item.id === t.id)
+        if (!job) continue
+        t.state = 'queued'
+        t.bytes = 0
+        t.speed = 0
+        delete t.error
+        const out = this.outByPeer.get(peerId)
+        if (out && !out.queue.some((item) => item.id === job.id)) out.queue.push(job)
+        if (out) void this.pump(out)
+        this.emit(true)
+        return
+      }
+      return
+    }
     if (msg.k === 'accept') {
       this.acceptWaits.get(t.id)?.finish(true)
       return
@@ -798,9 +991,7 @@ export class TransferManager {
       return
     }
     if (msg.k === 'ok') {
-      const ack = this.acks.get(t.id)
-      if (ack !== undefined) clearTimeout(ack)
-      this.acks.delete(t.id)
+      this.acks.get(t.id)?.finish(true)
       if (msg.sha && t.hash && msg.sha !== t.hash) {
         this.settle(t, 'failed', 'Checksum mismatch.')
         return
@@ -809,8 +1000,10 @@ export class TransferManager {
       this.settle(t, 'verified')
       this.handlers.onNotice(`Delivered ${t.name}`)
     } else if (msg.k === 'bad') {
+      this.acks.get(t.id)?.finish(false)
       this.settle(t, 'failed', msg.error || 'The receiver rejected the file.')
     } else if (msg.k === 'cancel') {
+      this.acks.get(t.id)?.finish(false)
       this.settle(t, 'canceled', 'The receiver canceled.')
     }
   }
@@ -858,6 +1051,41 @@ export class TransferManager {
     if (!link || !pending || !link.channel) return
     clearTimeout(pending.timer)
 
+    if (pending.batch) {
+      const b = pending.batch
+      link.pending = undefined
+      let dir: DirHandleLike | null = null
+      if (hasDirectoryPicker()) {
+        try {
+          dir = await pickDirectory()
+        } catch {
+          dir = null
+        }
+      }
+      this.inBatches.set(b.batchId, {
+        id: b.batchId,
+        peerId: link.peerId,
+        sender: link.peerId,
+        files: b.files,
+        dirs: b.dirs,
+        totalSize: b.totalSize,
+        dir,
+        resume: true,
+        expected: b.files.length,
+        done: 0,
+        failed: 0,
+        skipped: 0,
+        failedIds: [],
+      })
+      this.post(link.channel, { k: 'accept', id: b.batchId })
+      t.state = 'receiving'
+      t.bytes = 0
+      this.starts.set(t.id, Date.now())
+      this.moved.set(t.id, Date.now())
+      this.emit(true)
+      return
+    }
+
     if (!pending.legacy && pending.offer) {
       await this.startReceiveV2(link, pending, t, mode)
       return
@@ -893,7 +1121,13 @@ export class TransferManager {
     this.rejectIncoming(id, 'Declined.', 'canceled')
   }
 
-  private async startReceiveV2(link: InLink, pending: InPending, t: Transfer, mode: 'resume' | 'restart') {
+  private async startReceiveV2(
+    link: InLink,
+    pending: InPending,
+    t: Transfer,
+    mode: 'resume' | 'restart',
+    dir: DirHandleLike | null = null,
+  ) {
     const offer = pending.offer as FileOffer
     const senderId = offer.sender ?? link.peerId
     const key = partialKey(senderId, offer)
@@ -942,7 +1176,7 @@ export class TransferManager {
       backend = partialBackend()
       if (backend === 'fs') {
         try {
-          handle = await pickSaveHandle(t.name)
+          handle = dir ? await fileInDir(dir, offer.path ?? offer.name) : await pickSaveHandle(t.name)
           await truncateHandle(handle)
         } catch {
           this.post(link.channel, { k: 'reject', id: t.id, reason: 'Declined.' })
@@ -1148,6 +1382,9 @@ export class TransferManager {
       hashes?: unknown
       index?: number
       batchId?: string
+      files?: unknown
+      dirs?: unknown
+      totalSize?: number
     }
     try {
       msg = JSON.parse(raw) as typeof msg
@@ -1155,6 +1392,10 @@ export class TransferManager {
       return
     }
     const current = link.current
+    if (msg.k === 'batch' && msg.batchId) {
+      this.offerBatch(link, msg)
+      return
+    }
     if (msg.k === 'file') {
       this.offerReceive(link, msg)
       return
@@ -1214,13 +1455,58 @@ export class TransferManager {
     }
   }
 
+  // One prompt for the whole batch. Files arrive later as ordinary v2 offers
+  // carrying the batch id and are then accepted automatically.
+  private offerBatch(link: InLink, msg: { batchId?: string; files?: unknown; dirs?: unknown; totalSize?: number }) {
+    const batchId = msg.batchId as string
+    if (link.pending || this.transfers.has(batchId)) {
+      if (link.pending) this.post(link.channel, { k: 'reject', id: batchId, reason: 'Another transfer is already waiting for approval.' })
+      return
+    }
+    const validated = validateBatchOffer({ batchId, files: msg.files, dirs: msg.dirs, totalSize: msg.totalSize })
+    if ('error' in validated) {
+      this.post(link.channel, { k: 'reject', id: batchId, reason: validated.error })
+      return
+    }
+    const offer = validated.offer
+    const t: Transfer = {
+      id: batchId,
+      direction: 'receive',
+      name: `${offer.files.length} files`,
+      size: offer.totalSize,
+      peerId: link.peerId,
+      peerName: this.names.get(link.peerId) ?? 'Peer',
+      state: 'pending',
+      bytes: 0,
+      speed: 0,
+      at: Date.now(),
+      batch: {
+        id: batchId,
+        count: offer.files.length,
+        names: offer.files.slice(0, 3).map((f) => f.path),
+        totalSize: offer.totalSize,
+        dirs: offer.dirs.length,
+        done: 0,
+        failed: 0,
+        skipped: 0,
+      },
+    }
+    this.transfers.set(t.id, t)
+    this.order.push(t.id)
+    const timer = setTimeout(() => this.rejectIncoming(t.id, 'Not accepted in time.', 'failed'), ACCEPT_TIMEOUT)
+    link.pending = { id: t.id, timer, legacy: false, batch: { batchId, files: offer.files, dirs: offer.dirs, totalSize: offer.totalSize } }
+    this.emit(true)
+  }
+
   // The receiver never starts until the user approves the file.
   private offerReceive(
     link: InLink,
     msg: { id?: string; name?: string; size?: number; protocolVersion?: number; transferId?: string; sender?: string; path?: string; sha256?: string; blockSize?: number; blocks?: number; batchId?: string },
   ) {
     const id = msg.transferId ?? msg.id
-    if (!id || link.current || link.pending || this.transfers.has(id)) return
+    if (!id || link.current || link.pending) return
+    const previous = this.transfers.get(id)
+    if (previous && isActive(previous.state)) return
     const v2 = typeof msg.protocolVersion === 'number' && msg.protocolVersion >= 2
     if (v2) {
       const err = validateFileOffer(msg)
@@ -1231,7 +1517,7 @@ export class TransferManager {
       const offer = offerFrom(msg as Record<string, unknown>)
       offer.transferId = id
       const senderId = offer.sender ?? link.peerId
-      const t: Transfer = {
+      const fresh: Transfer = {
         id,
         direction: 'receive',
         name: offer.name,
@@ -1245,8 +1531,26 @@ export class TransferManager {
         speed: 0,
         at: Date.now(),
       }
-      this.transfers.set(t.id, t)
-      this.order.push(t.id)
+      let t = fresh
+      if (previous) {
+        // Retried file from an accepted batch: reuse its row.
+        previous.state = 'pending'
+        previous.bytes = 0
+        previous.speed = 0
+        previous.name = offer.name
+        previous.path = offer.path
+        previous.batchId = offer.batchId
+        delete previous.error
+        t = previous
+      } else {
+        this.transfers.set(t.id, t)
+        this.order.push(t.id)
+      }
+      const batch = offer.batchId ? this.inBatches.get(offer.batchId) : undefined
+      if (batch && batch.peerId === link.peerId) {
+        void this.startReceiveV2(link, { id: t.id, legacy: false, offer }, t, batch.resume ? 'resume' : 'restart', batch.dir)
+        return
+      }
       const timer = setTimeout(() => this.rejectIncoming(t.id, 'Not accepted in time.', 'failed'), ACCEPT_TIMEOUT)
       link.pending = { id: t.id, timer, legacy: false, offer }
       void getPartial(partialKey(senderId, offer)).then((rec) => {
@@ -1600,6 +1904,7 @@ export class TransferManager {
       }
     }
     this.inc.delete(link.conn)
+    for (const [id, batch] of this.inBatches) if (batch.peerId === link.peerId) this.inBatches.delete(id)
     link.pc.onicecandidate = null
     link.pc.ondatachannel = null
     link.pc.onconnectionstatechange = null
@@ -1623,7 +1928,7 @@ export class TransferManager {
     if (error) t.error = error
     else delete t.error
     const ack = this.acks.get(t.id)
-    if (ack !== undefined) clearTimeout(ack)
+    if (ack) ack.finish(false)
     this.acks.delete(t.id)
     const wait = this.acceptWaits.get(t.id)
     if (wait) wait.finish(false)
@@ -1631,7 +1936,55 @@ export class TransferManager {
     if (need) need.finish(null)
     const block = this.blockWaits.get(t.id)
     if (block) block.finish('fail')
+    if (t.direction === 'receive' && t.batchId && t.id !== t.batchId) this.noteBatchFile(t, state)
     this.trim()
+    this.emit(true)
+  }
+
+  private noteBatchFile(t: Transfer, state: TransferState) {
+    const batch = this.inBatches.get(t.batchId ?? '')
+    const summary = this.transfers.get(batch?.id ?? '')
+    if (!batch || !summary?.batch) return
+    if (state === 'verified') {
+      batch.done += 1
+      batch.failedIds = batch.failedIds.filter((id) => id !== t.id)
+      summary.bytes = Math.min(summary.size, summary.bytes + t.size)
+    } else if (state === 'failed') {
+      batch.failed += 1
+      if (!batch.failedIds.includes(t.id)) batch.failedIds.push(t.id)
+    } else if (state === 'canceled' || state === 'interrupted') {
+      batch.skipped += 1
+    } else {
+      return
+    }
+    summary.batch.done = batch.done
+    summary.batch.failed = batch.failed
+    summary.batch.skipped = batch.skipped
+    if (batch.done + batch.failed + batch.skipped >= batch.expected && isActive(summary.state)) {
+      if (batch.failed === batch.expected) this.settle(summary, 'failed', `All ${batch.expected} files failed.`)
+      else this.settle(summary, 'verified')
+    }
+    this.emit(true)
+  }
+
+  // Asks the sender to re-offer only the files that failed in this batch.
+  retryBatchFiles(batchId: string) {
+    const batch = this.inBatches.get(batchId)
+    if (!batch || !batch.failedIds.length) return
+    const link = [...this.inc.values()].find((l) => l.peerId === batch.peerId && l.channel?.readyState === 'open')
+    if (!link?.channel) return
+    const ids = [...batch.failedIds]
+    for (const id of ids) this.post(link.channel, { k: 'retry', id })
+    batch.failed = Math.max(0, batch.failed - ids.length)
+    batch.failedIds = []
+    const summary = this.transfers.get(batchId)
+    if (summary?.batch) {
+      summary.batch.failed = batch.failed
+      summary.state = 'receiving'
+      delete summary.error
+      this.starts.set(summary.id, Date.now())
+      this.moved.set(summary.id, Date.now())
+    }
     this.emit(true)
   }
 

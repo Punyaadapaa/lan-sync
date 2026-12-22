@@ -1,5 +1,5 @@
 import { BLOCK_SIZE, PARTIAL_TTL_MS, isExpired, type BlockBitmap } from './transferProtocol.ts'
-import { partialName } from './paths.ts'
+import { partialName, splitPath } from './paths.ts'
 
 // Minimal File System Access / OPFS shapes missing from the DOM lib.
 export interface WritableStreamLike {
@@ -75,6 +75,29 @@ export function partialBackend(): PartialBackend | 'memory' {
 
 export function canResume(): boolean {
   return partialBackend() !== 'memory'
+}
+
+// Opens a file inside a chosen folder, creating subfolders from a validated
+// relative path and renaming on collision instead of overwriting.
+export async function fileInDir(dir: DirHandleLike, path: string): Promise<FileHandleLike> {
+  const { dirs, name } = splitPath(path)
+  let current = dir
+  for (const part of dirs) current = await current.getDirectoryHandle(part, { create: true })
+  const dot = name.lastIndexOf('.')
+  const base = dot > 0 ? name.slice(0, dot) : name
+  const ext = dot > 0 ? name.slice(dot) : ''
+  for (let i = 0; i < 10_000; i++) {
+    const candidate = i === 0 ? name : `${base} (${i})${ext}`
+    let taken = false
+    try {
+      await current.getFileHandle(candidate, { create: false })
+      taken = true
+    } catch {
+      taken = false
+    }
+    if (!taken) return current.getFileHandle(candidate, { create: true })
+  }
+  throw new Error('No free file name.')
 }
 
 export async function pickSaveHandle(finalName: string): Promise<FileHandleLike> {

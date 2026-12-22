@@ -21,6 +21,7 @@ export default function TransferCard({
   onDismiss,
   onAccept,
   onReject,
+  onRetryBatch,
   onRemovePartial,
   onClearPartials,
 }: {
@@ -36,6 +37,7 @@ export default function TransferCard({
   onDismiss: (id: string) => void
   onAccept: (id: string, mode?: 'resume' | 'restart') => void
   onReject: (id: string) => void
+  onRetryBatch: (batchId: string) => void
   onRemovePartial: (key: string) => void
   onClearPartials: () => void
 }) {
@@ -72,7 +74,13 @@ export default function TransferCard({
   }
 
   const meta = (t: Transfer) => {
+    if (t.batch && t.state !== 'pending') {
+      const failed = t.batch.failed ? ` · ${t.batch.failed} failed` : ''
+      const skipped = t.batch.skipped ? ` · ${t.batch.skipped} skipped` : ''
+      return `${t.batch.done} of ${t.batch.count} files saved${failed}${skipped}`
+    }
     if (t.state === 'pending') return 'Waiting for your approval'
+    if (t.batch) return 'Waiting for your approval'
     if (t.state === 'queued') return 'Waiting in queue'
     if (t.state === 'preparing') return 'Preparing file (hashing blocks)…'
     if (t.state === 'connecting') return 'Opening the direct link'
@@ -123,7 +131,7 @@ export default function TransferCard({
                 <span className="font-mono text-[13px] font-medium text-[var(--accent-text)]">
                   {transferPercent(current)}%
                 </span>
-                {current.state !== 'pending' && (
+                {current.state !== 'pending' && !current.batch && (
                   <>
                     {current.direction === 'receive' && (
                       <button
@@ -167,7 +175,11 @@ export default function TransferCard({
             {current.state === 'pending' && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2.5">
                 <p className="text-[11px] text-[var(--secondary)]">
-                  {current.resume
+                  {current.batch
+                    ? `${current.batch.count} files · ${formatBytes(current.batch.totalSize)}${
+                        current.batch.dirs ? ` · ${current.batch.dirs} folders` : ''
+                      } — ${current.batch.names.join(', ')}${current.batch.count > 3 ? '…' : ''}. You will choose one folder to save them in.`
+                    : current.resume
                     ? `Partial data found: ${current.resume.percent}% saved (${formatBytes(current.resume.savedBytes)}, ${partialAge({ updatedAt: current.resume.updatedAt })}).`
                     : supportsDiskStreaming()
                     ? canResume
@@ -202,7 +214,7 @@ export default function TransferCard({
                     onClick={() => onAccept(current.id, current.resume ? 'resume' : 'restart')}
                     className="h-7 rounded-[8px] bg-[var(--primary)] px-2.5 text-[11px] font-medium text-[var(--canvas)] hover:opacity-90"
                   >
-                    {current.resume ? `Resume (${current.resume.percent}%)` : 'Accept'}
+                    {current.batch ? 'Accept batch' : current.resume ? `Resume (${current.resume.percent}%)` : 'Accept'}
                   </Button>
                 </div>
               </div>
@@ -331,6 +343,15 @@ export default function TransferCard({
                     )}
                   </p>
                 </div>
+                {t.batch && t.batch.failed > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onRetryBatch(t.batch!.id)}
+                    className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)] hover:bg-[var(--raised)]"
+                  >
+                    Retry {t.batch.failed} failed
+                  </button>
+                )}
                 {t.state === 'verified' && t.url && (
                   <a
                     href={t.url}

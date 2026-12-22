@@ -32,6 +32,9 @@ export interface FileOffer {
 export interface BatchFileEntry {
   path: string
   size: number
+  sha256: string
+  blockSize: number
+  blocks: number
 }
 
 export interface BatchOffer {
@@ -183,14 +186,21 @@ export function validateBatchOffer(raw: unknown): { error: string } | { offer: B
     const p = sanitizeRelativePath(f.path)
     if (!p.ok) return { error: `Invalid path: ${p.error}.` }
     if (typeof f.size !== 'number' || !Number.isSafeInteger(f.size) || f.size < 0) return { error: 'Invalid file size.' }
+    if (typeof f.sha256 !== 'string' || !SHA256_RE.test(f.sha256)) return { error: 'Invalid file SHA-256.' }
+    if (typeof f.blockSize !== 'number' || !Number.isSafeInteger(f.blockSize) || f.blockSize < 64 * 1024 || f.blockSize > 64 * 1024 * 1024) {
+      return { error: 'Invalid block size.' }
+    }
+    const want = blockCountFor(f.size, f.blockSize)
+    if (want < 0 || want > MAX_BLOCK_COUNT) return { error: 'File is too large for this protocol.' }
+    if (f.blocks !== want) return { error: 'Block count does not match the file size.' }
     const key = p.path.toLowerCase()
     if (seen.has(key)) return { error: 'Duplicate path in batch.' }
     seen.add(key)
     total += f.size
     if (!Number.isSafeInteger(total)) return { error: 'Batch total size overflow.' }
-    metaBytes += byteLength(p.path) + 32
+    metaBytes += byteLength(p.path) + 32 + 76
     if (metaBytes > MAX_BATCH_META_BYTES) return { error: 'Batch metadata is too large.' }
-    files.push({ path: p.path, size: f.size })
+    files.push({ path: p.path, size: f.size, sha256: f.sha256, blockSize: f.blockSize, blocks: f.blocks })
   }
 
   const dirs: string[] = []

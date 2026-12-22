@@ -429,6 +429,7 @@ export default function App() {
                 onDismiss={room.dismissTransfer}
                 onAccept={room.acceptTransfer}
                 onReject={room.rejectTransfer}
+                onRetryBatch={room.retryBatch}
                 onRemovePartial={room.removePartial}
                 onClearPartials={room.clearPartials}
               />

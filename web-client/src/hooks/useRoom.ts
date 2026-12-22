@@ -303,6 +303,10 @@ export function useRoom() {
     managerRef.current?.rejectTransfer(id)
   }, [])
 
+  const retryBatch = useCallback((batchId: string) => {
+    managerRef.current?.retryBatchFiles(batchId)
+  }, [])
+
   // Host-only: the server persists the new PIN and kicks every peer, then the
   // socket effect reconnects this page with the new credential.
   const rotatePin = useCallback(async (): Promise<string> => {
@@ -344,6 +348,7 @@ export function useRoom() {
     dismissTransfer,
     acceptTransfer,
     rejectTransfer,
+    retryBatch,
     rotatePin,
   }
 }
