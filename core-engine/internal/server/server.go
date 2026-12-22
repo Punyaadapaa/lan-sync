@@ -484,6 +484,9 @@ func (e *Engine) join(p *peer) error {
 		p.id = msg.PeerID
 		p.name = cleanName(msg.Name)
 		p.kind = normalizeKind(msg.Kind)
+		p.deviceID = cleanDeviceID(msg.DeviceID)
+		p.caps = cleanCaps(msg.Caps)
+		p.proto = msg.Protocol
 
 		if err := e.hub.add(p); err != nil {
 			e.roomMu.Unlock()

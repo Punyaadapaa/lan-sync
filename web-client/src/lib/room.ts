@@ -96,6 +96,27 @@ function randomPeerId(): string {
   return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
+// Stable id for this browser profile. Transfer resume keys partial data by it,
+// so a sender that restarts and pairs again can still be recognised by the
+// receiver; room sockets still use their own per-tab peer id.
+export function deviceId(): string {
+  try {
+    const key = 'lansync:deviceId'
+    const stored = localStorage.getItem(key)
+    if (stored && /^[A-Za-z0-9_-]{8,64}$/.test(stored)) return stored
+    const next = randomPeerId()
+    localStorage.setItem(key, next)
+    return next
+  } catch {
+    return randomPeerId()
+  }
+}
+
+// Capability list announced at join; the engine relays it to other peers so
+// both ends can agree on the resume protocol before offering a file.
+export const PROTOCOL_VERSION = 2
+export const CLIENT_CAPS = ['resume', 'batch', 'folder']
+
 // The engine hashes the PIN as sha256("lansync:room:v1:" + pin) in lowercase
 // hex. Returns null when SubtleCrypto is unavailable (plain HTTP fallback).
 export async function roomHash(pin: string): Promise<string | null> {
@@ -216,6 +237,9 @@ export class RoomSocket {
         peerId: this.id,
         name: this.identity.name,
         kind: this.identity.kind,
+        deviceId: deviceId(),
+        protocolVersion: PROTOCOL_VERSION,
+        caps: CLIENT_CAPS,
       }
       if (this.pair) {
         msg.pair = this.pair

@@ -418,14 +418,20 @@ export default function App() {
             <div className={`flex-shrink-0 ${mobileTab === 'clipboard' ? 'hidden lg:block' : 'block'}`}>
               <TransferCard
                 transfers={room.transfers}
+                partials={room.partials}
+                canResume={room.canResume}
                 targetName={target?.name}
                 connected={online}
                 onPick={pickFiles}
                 onDrop={sendToPeer}
                 onCancel={room.cancelTransfer}
+                onDiscard={(id) => room.cancelTransfer(id, true)}
                 onDismiss={room.dismissTransfer}
                 onAccept={room.acceptTransfer}
                 onReject={room.rejectTransfer}
+                onRetryBatch={room.retryBatch}
+                onRemovePartial={room.removePartial}
+                onClearPartials={room.clearPartials}
               />
             </div>
             {/* ClipboardBox */}
