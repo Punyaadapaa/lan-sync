@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react'
 import {
   ArrowRightLeft,
   Clipboard,
@@ -8,6 +8,7 @@ import {
   Plus,
   Radio,
   Sun,
+  ShieldAlert,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -21,6 +22,7 @@ import QrPairingModal from './components/QrPairingModal'
 import PinGate from './components/PinGate'
 import { useRoom } from './hooks/useRoom'
 import { isActive, transferPercent } from './lib/transfer'
+import { fetchPairToken } from '@/lib/api'
 
 function kindToType(kind: string): Device['type'] {
   if (kind === 'mobile' || kind === 'browser' || kind === 'tv') return kind
@@ -33,19 +35,39 @@ function formatAddr(addr?: string): string | undefined {
   return addr === '::1' || addr === '127.0.0.1' ? 'localhost' : addr
 }
 
-// A pairing link opened on localhost (or a non-LAN address such as Tailscale)
-// is useless to a phone: swap in the machine's LAN address so the QR resolves.
-const ipv4 = /^\d{1,3}(\.\d{1,3}){3}$/
-const privateLan = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
+// Security indicator: shows CA fingerprint status
+export function SecurityStatus({
+  pinState,
+  isLocal,
+}: {
+  pinState: ReturnType<typeof useRoom>['pinState']
+  isLocal: ReturnType<typeof useRoom>['isLocal']
+}) {
+  if (pinState !== 'ready') return null
 
-function pairingOrigin(primaryIp: string | null): string {
-  const { hostname, protocol, port } = window.location
-  const loopback =
-    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]'
-  const offLan = ipv4.test(hostname) && !privateLan.test(hostname)
-  if (!primaryIp || (!loopback && !offLan)) return window.location.origin
-  return `${protocol}//${primaryIp}${port ? `:${port}` : ''}`
+  const caFingerprint = localStorage.getItem('lansync:caFingerprint')
+  const isSecure = isLocal || caFingerprint !== null
+
+  return (
+    <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--muted)]">
+      <span
+        className={`size-2 rounded-full ${
+          isSecure
+            ? 'bg-[var(--success)]'
+            : 'bg-[var(--accent)] animate-pulse'
+        }`}
+      />
+      {isSecure
+        ? isLocal
+          ? 'Local connection (trusted)'
+          : 'Certificate pinned'
+        : 'No CA fingerprint — verify QR'}
+    </div>
+  )
 }
+
+// A pairing link opened on localhost (or a non-LAN address such as Tailscale)
+// is useless to a phone: QrPairingModal swaps in the machine's LAN address.
 
 export default function App() {
   const room = useRoom()
@@ -114,9 +136,6 @@ export default function App() {
     ? 'bg-[var(--accent)]'
     : 'bg-[var(--destructive)]'
 
-  const pairingUrl = room.pin
-    ? `${pairingOrigin(room.primaryIp)}/?pin=${room.pin}`
-    : ''
   const pair = () => (room.pin ? setShowQr(true) : toast.info('Join a room first'))
 
   // Only another browser in the room can take a WebRTC offer; the engine machine
@@ -136,6 +155,16 @@ export default function App() {
   const activeLabel = activeTransfer
     ? `${activeTransfer.direction === 'send' ? 'Sending' : 'Receiving'} · ${transferPercent(activeTransfer)}%`
     : undefined
+
+  // Refresh pair token callback for the QR modal
+  const refreshPairToken = useCallback(async () => {
+    try {
+      return await fetchPairToken()
+    } catch {
+      toast.error('Could not generate new pairing token')
+      return ''
+    }
+  }, [])
 
   const pickFiles = () => {
     if (!target) {
@@ -169,6 +198,9 @@ export default function App() {
     toast.info(`Selected ${device.name}${device.addr ? ` (${device.addr})` : ''}`)
   }
 
+  // Check if we're on HTTP (insecure fallback)
+  const isHttpFallback = window.location.protocol === 'http:'
+
   if (room.pinState === 'required') {
     return <PinGate hostName={room.host?.name} error={room.pinError} onSubmit={room.submitPin} />
   }
@@ -176,6 +208,15 @@ export default function App() {
   return (
     <div className={`${dark ? 'dark' : ''} min-h-[100dvh] lg:h-screen w-screen bg-[var(--canvas)] text-[var(--primary)] transition-colors duration-200 overflow-x-hidden lg:overflow-hidden flex flex-col p-3 sm:p-3.5 lg:p-4.5`}>
       <div className="w-full h-full flex flex-col flex-1 min-h-0">
+        {/* HTTP Fallback Warning Banner */}
+        {isHttpFallback && (
+          <div className="flex-shrink-0 mb-2.5 flex items-center gap-2 rounded-[10px] border border-[var(--destructive)]/40 bg-[var(--destructive)]/10 p-3 text-[11px] font-mono text-[var(--destructive)]" role="alert">
+            <ShieldAlert className="size-3.5 shrink-0" />
+            <span className="font-medium">Insecure transport</span>
+            <span className="flex-1">Clipboard disabled on HTTP. Use HTTPS for clipboard sync. File transfer still works.</span>
+          </div>
+        )}
+
         {/* Top Header */}
         <header className="flex-shrink-0 mb-3 sm:mb-3.5 flex items-center justify-between gap-2 sm:gap-4 border-b border-[var(--border)] pb-3 sm:pb-3.5">
           {/* Brand Wordmark & Glyph */}
@@ -198,7 +239,7 @@ export default function App() {
                   v3.0 P2P
                 </span>
               </div>
-              <p className="hidden md:block text-[12px] text-[var(--secondary)]">Local network file transfer &amp; clipboard</p>
+              <p className="hidden md:block text-[12px] text-[var(--secondary)]">Local network file transfer & clipboard</p>
             </div>
           </div>
 
@@ -369,7 +410,7 @@ export default function App() {
             <div className={`flex-1 min-h-0 flex flex-col ${mobileTab === 'transfer' ? 'hidden lg:flex' : 'flex'}`}>
               <ClipboardBox
                 clips={room.clips}
-                connected={online}
+                connected={online && !isHttpFallback}
                 onSend={room.sendClipboard}
                 onDismiss={room.dismissClip}
               />
@@ -382,6 +423,9 @@ export default function App() {
           <div className="flex items-center gap-2">
             <span className={`size-2 rounded-full ${dotClass}`} />
             <span>{online ? 'Zero-cloud · local room connected' : 'Zero-cloud · no cloud relay'}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <SecurityStatus {...room} />
           </div>
           <span>Wi-Fi Multicast 239.255.77.77:53318</span>
         </footer>
@@ -401,10 +445,11 @@ export default function App() {
       {/* Pairing Modal */}
       {showQr && room.pin && (
         <QrPairingModal
-          url={pairingUrl}
           pin={room.pin}
+          primaryIp={room.primaryIp}
           peers={room.peers.length}
           onClose={() => setShowQr(false)}
+          onRefreshToken={refreshPairToken}
         />
       )}
 

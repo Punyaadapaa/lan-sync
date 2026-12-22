@@ -22,9 +22,29 @@ export function isPin(value: string): boolean {
   return PIN_RE.test(value)
 }
 
+// Pair token: 128-bit hex string (32 chars)
+const PAIR_RE = /^[a-f0-9]{32}$/
+
+export function isPair(value: string): boolean {
+  return PAIR_RE.test(value)
+}
+
 export function readPinFromUrl(): string | null {
   const pin = new URLSearchParams(window.location.search).get('pin')?.trim() ?? ''
   return isPin(pin) ? pin : null
+}
+
+export function readPairFromUrl(): string | null {
+  const pair = new URLSearchParams(window.location.search).get('pair')?.trim() ?? ''
+  return isPair(pair) ? pair : null
+}
+
+// Remove ?pin and ?pair from URL after successful join
+export function clearJoinParams(): void {
+  const url = new URL(window.location.href)
+  url.searchParams.delete('pin')
+  url.searchParams.delete('pair')
+  window.history.replaceState({}, '', url.toString())
 }
 
 export function thisDevice(): { name: string; kind: 'mobile' | 'browser' } {
@@ -110,16 +130,94 @@ export class RoomSocket {
   private stopped = false
   private attempt = 0
   private retryTimer: ReturnType<typeof setTimeout> | undefined
+  private caFingerprint: string | null = null
 
   constructor(
-    private readonly pin: string,
+    private readonly pin: string | null,
+    private readonly pair: string | null,
     private readonly identity: { name: string; kind: string },
     private readonly handlers: Handlers,
   ) {}
 
+  /**
+   * Fetch and cache the CA fingerprint for certificate pinning.
+   * Returns the fingerprint if valid, null if unavailable.
+   */
+  private async fetchCAFingerprint(): Promise<string | null> {
+    // Don't pin on HTTP fallback (insecure transport)
+    if (window.location.protocol === 'http:') {
+      return null
+    }
+
+    // Check localStorage first
+    const stored = localStorage.getItem('lansync:caFingerprint')
+    if (stored) {
+      this.caFingerprint = stored
+      return stored
+    }
+
+    try {
+      const res = await fetch('/api/ca-fingerprint', { cache: 'no-store' })
+      if (!res.ok) return null
+      const body = (await res.json()) as { fingerprint?: string }
+      const fingerprint = body.fingerprint
+      if (!fingerprint) return null
+
+      // Cache for future connections
+      localStorage.setItem('lansync:caFingerprint', fingerprint)
+      this.caFingerprint = fingerprint
+      return fingerprint
+    } catch {
+      return null
+    }
+  }
+  
   start() {
     this.stopped = false
-    this.open()
+    this.open().catch(console.error)
+  }
+
+  async open() {
+    this.handlers.onStatus(this.attempt < 3 ? 'connecting' : 'reconnecting')
+
+    // Fetch CA fingerprint for certificate pinning (HTTPS only)
+    if (window.location.protocol === 'https:') {
+      const fingerprint = await this.fetchCAFingerprint()
+      if (fingerprint) {
+        // Fingerprint is stored for future reference. The browser will show
+        // its own certificate warning on first connect; user should compare
+        // the fingerprint shown in the browser with the one in the QR code.
+        // We don't block the connection here because the TLS handshake
+        // happens before we can intercept it.
+      }
+    }
+
+    const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
+    const ws = new WebSocket(`${scheme}://${window.location.host}/ws`)
+    this.ws = ws
+
+    ws.onopen = () => {
+      const msg: Record<string, unknown> = {
+        type: 'hello',
+        peerId: this.id,
+        name: this.identity.name,
+        kind: this.identity.kind,
+      }
+      if (this.pair) {
+        msg.pair = this.pair
+      } else {
+        msg.room = this.pin
+      }
+      this.send(msg)
+    }
+
+    ws.onmessage = (event) => this.receive(String(event.data))
+
+    ws.onclose = () => {
+      if (this.ws !== ws) return
+      this.ws = null
+      this.scheduleRetry()
+    }
   }
 
   stop() {
@@ -139,31 +237,7 @@ export class RoomSocket {
     return this.send({ type: 'signal', to, data })
   }
 
-  private open() {
-    this.handlers.onStatus(this.attempt < 3 ? 'connecting' : 'reconnecting')
 
-    const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
-    const ws = new WebSocket(`${scheme}://${window.location.host}/ws`)
-    this.ws = ws
-
-    ws.onopen = () => {
-      this.send({
-        type: 'hello',
-        room: this.pin,
-        peerId: this.id,
-        name: this.identity.name,
-        kind: this.identity.kind,
-      })
-    }
-
-    ws.onmessage = (event) => this.receive(String(event.data))
-
-    ws.onclose = () => {
-      if (this.ws !== ws) return
-      this.ws = null
-      this.scheduleRetry()
-    }
-  }
 
   private scheduleRetry() {
     if (this.stopped) return
@@ -186,6 +260,8 @@ export class RoomSocket {
         if (!msg.self) return
         this.attempt = 0
         this.handlers.onStatus('online')
+        // Clear join params from URL after successful join
+        clearJoinParams()
         this.handlers.onWelcome(msg.self, msg.peers ?? [])
         break
       case 'peer_join':

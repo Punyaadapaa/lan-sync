@@ -63,13 +63,23 @@ func main() {
 		log.Fatal("nothing to serve: pass -https and/or -http")
 	}
 
-	cert, err := security.LoadOrCreateCert(filepath.Join(dir, "tls"))
+	// Load or create CA, issue leaf certificate for the engine
+	leafCert, ca, err := security.LoadOrCreateLeafCert(filepath.Join(dir, "tls"))
 	if err != nil {
 		log.Fatalf("tls: %v", err)
 	}
 
 	roomHash := security.RoomHash(pin)
 	selfID := randomID()
+
+	// Generate initial pair token
+	pairToken := security.GeneratePairToken(pin)
+
+	// Determine primary LAN IP for origin/host checks
+	var primaryIP string
+	if ips := lan.LocalIPv4s(); len(ips) > 0 {
+		primaryIP = ips[0].String()
+	}
 
 	var disc *discovery.Discovery
 	if port := announcePort(*httpsAddr, *httpAddr); port > 0 {
@@ -81,14 +91,19 @@ func main() {
 	}
 
 	engine := server.New(server.Config{
-		Pin:       pin,
-		RoomHash:  roomHash,
-		Name:      name,
-		PeerID:    selfID,
-		Kind:      "host",
-		Version:   version,
-		Web:       lansync.WebDist(),
-		Discovery: disc,
+		Pin:              pin,
+		RoomHash:         roomHash,
+		Name:             name,
+		PeerID:           selfID,
+		Kind:             "host",
+		Version:          version,
+		Web:              lansync.WebDist(),
+		Discovery:        disc,
+		PairToken:        pairToken,
+		HTTPOnly:         *httpsAddr == "",
+		PrimaryIP:        primaryIP,
+		CAFingerprint:    ca.Fingerprint,
+		CACertPath:       filepath.Join(dir, "tls", "ca.pem"),
 	})
 	handler := engine.Handler()
 
@@ -104,7 +119,7 @@ func main() {
 			Handler:           handler,
 			ReadHeaderTimeout: 10 * time.Second,
 			TLSConfig: &tls.Config{
-				Certificates: []tls.Certificate{cert},
+				Certificates: []tls.Certificate{*leafCert},
 				MinVersion:   tls.VersionTLS12,
 			},
 			// WebSocket upgrades need Hijack, which HTTP/2 does not offer here.
@@ -131,7 +146,7 @@ func main() {
 		}()
 	}
 
-	printBanner(pin, name, *httpsAddr, *httpAddr, disc != nil)
+	printBanner(pin, name, *httpsAddr, *httpAddr, disc != nil, primaryIP, ca.Fingerprint)
 
 	select {
 	case err := <-errs:
@@ -194,7 +209,7 @@ func announcePort(httpsAddr, httpAddr string) int {
 	return 0
 }
 
-func printBanner(pin, name, httpsAddr, httpAddr string, discovered bool) {
+func printBanner(pin, name, httpsAddr, httpAddr string, discovered bool, primaryIP, caFingerprint string) {
 	scheme, port := "https", announcePort(httpsAddr, httpAddr)
 	if httpsAddr == "" {
 		scheme = "http"
@@ -202,19 +217,23 @@ func printBanner(pin, name, httpsAddr, httpAddr string, discovered bool) {
 
 	fmt.Printf("\nLAN-Sync %s · %s\n", version, name)
 	fmt.Printf("Room PIN   %s\n", pin)
+	if primaryIP != "" {
+		fmt.Printf("Primary IP %s\n", primaryIP)
+	}
 	for _, ip := range lan.LocalIPv4s() {
 		fmt.Printf("  %s://%s:%d\n", scheme, ip, port)
 	}
 	fmt.Printf("  %s://localhost:%d\n", scheme, port)
 	if httpsAddr != "" && httpAddr != "" {
-		fmt.Printf("  http://localhost:%s  (fallback)\n", portOf(httpAddr))
+		fmt.Printf("  http://localhost:%s  (fallback - INSECURE)\n", portOf(httpAddr))
 	}
 	if discovered {
 		fmt.Printf("Discovery  %s:%d over multicast\n", discovery.GroupAddr, discovery.Port)
 	} else {
 		fmt.Printf("Discovery  off — only browsers on this machine can join\n")
 	}
-	fmt.Printf("Certificate is self-signed: accept the browser warning once.\n\n")
+	fmt.Printf("CA Fingerprint %s\n", caFingerprint)
+	fmt.Printf("Certificate is signed by LAN-Sync Root CA.\n\n")
 }
 
 func portOf(addr string) string {

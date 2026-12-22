@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { fetchPeers, fetchRoomPin, type PeerInfo } from '@/lib/api'
+import { fetchPeers, fetchRoomPin, fetchCAFingerprint, type PeerInfo } from '@/lib/api'
 import {
   RoomSocket,
   clipBytes,
   isPin,
   readPinFromUrl,
+  readPairFromUrl,
   roomHash,
   thisDevice,
   CLIP_BYTES,
@@ -26,6 +27,7 @@ const LOOKUP_RETRY = 5_000
 export function useRoom() {
   const [pinState, setPinState] = useState<PinState>('resolving')
   const [pin, setPin] = useState<string | null>(null)
+  const [pair, setPair] = useState<string | null>(null)
   const [pinError, setPinError] = useState<string | null>(null)
   const [status, setStatus] = useState<ConnStatus>('connecting')
   const [self, setSelf] = useState<PeerInfo | null>(null)
@@ -45,12 +47,13 @@ export function useRoom() {
   const nameRef = useRef(new Map<string, string>())
   const clipSeq = useRef(0)
 
-  // Resolve the room: ?pin= from a pairing link, else ask the engine (host
+  // Resolve the room: ?pin= or ?pair= from a pairing link, else ask the engine (host
   // only). Remote devices without either land on the PIN gate.
   useEffect(() => {
     let cancelled = false
     let retry: ReturnType<typeof setTimeout> | undefined
     const urlPin = readPinFromUrl()
+    const urlPair = readPairFromUrl()
 
     const resolve = async () => {
       try {
@@ -58,7 +61,10 @@ export function useRoom() {
         if (cancelled) return
         setIsLocal(info !== null)
         setPrimaryIp(info?.primary ?? null)
-        if (urlPin) {
+        if (urlPair) {
+          setPair(urlPair)
+          setPinState('ready')
+        } else if (urlPin) {
           setPin(urlPin)
           setPinState('ready')
         } else if (info) {
@@ -69,6 +75,11 @@ export function useRoom() {
         }
       } catch {
         if (cancelled) return
+        if (urlPair) {
+          setPair(urlPair)
+          setPinState('ready')
+          return
+        }
         if (urlPin) {
           setPin(urlPin)
           setPinState('ready')
@@ -87,18 +98,19 @@ export function useRoom() {
   }, [])
 
   useEffect(() => {
-    if (!pin) {
+    const secret = pin ?? pair
+    if (!secret) {
       setHash(null)
       return
     }
     let cancelled = false
-    void roomHash(pin).then((value) => {
+    void roomHash(secret).then((value) => {
       if (!cancelled) setHash(value)
     })
     return () => {
       cancelled = true
     }
-  }, [pin])
+  }, [pin, pair])
 
   // Discovery and the engine's own identity come from HTTP; live browser peers
   // come from the socket. Both are needed, so they live in separate lists.
@@ -144,8 +156,19 @@ export function useRoom() {
   const handleProtocolError = useCallback((code: string, message: string) => {
     if (code === 'bad_room') {
       setPin(null)
+      setPair(null)
       setPinState('required')
-      setPinError('That PIN does not match this room.')
+      setPinError('That PIN or pair token does not match this room.')
+      setStatus('offline')
+      setSelf(null)
+      setPeers([])
+      return
+    }
+    if (code === 'rate_limited') {
+      setPin(null)
+      setPair(null)
+      setPinState('required')
+      setPinError('Too many PIN attempts. Please wait before trying again.')
       setStatus('offline')
       setSelf(null)
       setPeers([])
@@ -155,7 +178,8 @@ export function useRoom() {
   }, [])
 
   useEffect(() => {
-    if (pinState !== 'ready' || !pin) return
+    const secret = pin ?? pair
+    if (pinState !== 'ready' || !secret) return
 
     const manager = new TransferManager({
       onChange: (next, chunks) => {
@@ -167,7 +191,7 @@ export function useRoom() {
     })
     managerRef.current = manager
 
-    const socket = new RoomSocket(pin, identity, {
+    const socket = new RoomSocket(pin, pair, identity, {
       onStatus: setStatus,
       onWelcome: (me, others) => {
         setSelf(me)
@@ -193,7 +217,7 @@ export function useRoom() {
       if (socketRef.current === socket) socketRef.current = null
       if (managerRef.current === manager) managerRef.current = null
     }
-  }, [pin, pinState, identity, handleClipboard, handleProtocolError])
+  }, [pin, pair, pinState, identity, handleClipboard, handleProtocolError])
 
   // Peer names are captured when a transfer starts or a file arrives.
   useEffect(() => {
@@ -210,6 +234,7 @@ export function useRoom() {
     setPinError(null)
     setStatus('connecting')
     setPin(clean)
+    setPair(null)
     setPinState('ready')
     return true
   }, [])
@@ -254,6 +279,7 @@ export function useRoom() {
   return {
     pinState,
     pin,
+    pair,
     pinError,
     status,
     self,

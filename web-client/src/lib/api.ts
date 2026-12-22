@@ -25,12 +25,31 @@ export async function fetchPeers(): Promise<PeersResponse> {
 export interface RoomInfo {
   pin: string
   primary?: string
+  pair?: string
 }
 
 export async function fetchRoomPin(): Promise<RoomInfo | null> {
   const res = await fetch('/api/room', { cache: 'no-store' })
   if (res.status === 403) return null
   if (!res.ok) throw new Error(`GET /api/room: ${res.status}`)
-  const body = (await res.json()) as { pin?: string; primary?: string }
-  return body.pin ? { pin: body.pin, primary: body.primary } : null
+  const body = (await res.json()) as { pin?: string; primary?: string; pair?: string }
+  return body.pin ? { pin: body.pin, primary: body.primary, pair: body.pair } : null
+}
+
+// Fetch a new one-time pairing token from the engine (host only).
+export async function fetchPairToken(): Promise<string> {
+  const res = await fetch('/api/pair', { cache: 'no-store', method: 'GET' })
+  if (!res.ok) throw new Error(`GET /api/pair: ${res.status}`)
+  const body = (await res.json()) as { token?: string }
+  if (!body.token) throw new Error('No pair token in response')
+  return body.token
+}
+
+// Fetch the CA fingerprint for certificate pinning verification.
+export async function fetchCAFingerprint(): Promise<string> {
+  const res = await fetch('/api/ca-fingerprint', { cache: 'no-store' })
+  if (!res.ok) throw new Error(`GET /api/ca-fingerprint: ${res.status}`)
+  const body = (await res.json()) as { fingerprint?: string }
+  if (!body.fingerprint) throw new Error('No CA fingerprint in response')
+  return body.fingerprint
 }

@@ -15,7 +15,7 @@ import (
 func TestHealth(t *testing.T) {
 	_, srv := testEngine(t)
 
-	res, err := http.Get(srv.URL + "/api/health")
+	res, err := srv.Client().Get(srv.URL + "/api/health")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -39,7 +39,7 @@ func TestHealth(t *testing.T) {
 func TestRoomPinOnLoopback(t *testing.T) {
 	_, srv := testEngine(t)
 
-	res, err := http.Get(srv.URL + "/api/room")
+	res, err := srv.Client().Get(srv.URL + "/api/room")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestPeersEndpoint(t *testing.T) {
 	phone := dialWS(t, srv)
 	phone.hello(t, "phone", "Phone")
 
-	res, err := http.Get(srv.URL + "/api/peers")
+	res, err := srv.Client().Get(srv.URL + "/api/peers")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestPeersEndpoint(t *testing.T) {
 func TestStaticClientIsServed(t *testing.T) {
 	_, srv := testEngine(t)
 
-	res, err := http.Get(srv.URL + "/")
+	res, err := srv.Client().Get(srv.URL + "/")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -148,5 +148,36 @@ func TestFallbackPageWhenClientIsNotBuilt(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "make build-web") {
 		t.Fatalf("fallback page missing build hint: %q", rec.Body.String())
+	}
+}
+
+func TestPairTokenIsSingleUse(t *testing.T) {
+	_, srv := testEngine(t)
+
+	res, err := srv.Client().Get(srv.URL + "/api/pair")
+	if err != nil {
+		t.Fatalf("get pair: %v", err)
+	}
+	defer res.Body.Close()
+	var issued struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&issued); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(issued.Token) != 32 {
+		t.Fatalf("token = %q, want 32 hex chars", issued.Token)
+	}
+
+	first := dialWS(t, srv)
+	first.write(t, inbound{Type: "hello", Pair: issued.Token, PeerID: "a", Name: "A", Kind: "browser"})
+	if msg := first.read(t); msg.Type != "welcome" {
+		t.Fatalf("first pair join: %+v", msg)
+	}
+
+	second := dialWS(t, srv)
+	second.write(t, inbound{Type: "hello", Pair: issued.Token, PeerID: "b", Name: "B", Kind: "browser"})
+	if msg := second.read(t); msg.Type != "error" || msg.Code != "bad_room" {
+		t.Fatalf("reused token: %+v", msg)
 	}
 }

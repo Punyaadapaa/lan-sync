@@ -9,22 +9,25 @@ import (
 	"time"
 )
 
-func TestLoadOrCreateCertPersists(t *testing.T) {
+func TestLoadOrCreateLeafCertPersists(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "tls")
 
-	first, err := LoadOrCreateCert(dir)
+	firstLeaf, firstCA, err := LoadOrCreateLeafCert(dir)
 	if err != nil {
 		t.Fatalf("first call: %v", err)
 	}
-	second, err := LoadOrCreateCert(dir)
+	secondLeaf, secondCA, err := LoadOrCreateLeafCert(dir)
 	if err != nil {
 		t.Fatalf("second call: %v", err)
 	}
-	if !bytes.Equal(first.Certificate[0], second.Certificate[0]) {
+	if !bytes.Equal(firstLeaf.Certificate[0], secondLeaf.Certificate[0]) {
 		t.Fatal("certificate was regenerated instead of reused")
 	}
+	if firstCA.Fingerprint != secondCA.Fingerprint {
+		t.Fatal("CA fingerprint changed between calls")
+	}
 
-	leaf, err := x509.ParseCertificate(first.Certificate[0])
+	leaf, err := x509.ParseCertificate(firstLeaf.Certificate[0])
 	if err != nil {
 		t.Fatalf("parse certificate: %v", err)
 	}
@@ -44,13 +47,32 @@ func TestLoadOrCreateCertPersists(t *testing.T) {
 	}
 }
 
-func TestLoadOrCreateCertReplacesCorruptPair(t *testing.T) {
+func TestLoadOrCreateLeafCertReplacesCorruptPair(t *testing.T) {
 	dir := t.TempDir()
-	writeTestFile(t, filepath.Join(dir, "cert.pem"), "not a certificate")
-	writeTestFile(t, filepath.Join(dir, "key.pem"), "not a key")
+	writeTestFile(t, filepath.Join(dir, "ca.pem"), "not a certificate")
+	writeTestFile(t, filepath.Join(dir, "ca.key"), "not a key")
 
-	if _, err := LoadOrCreateCert(dir); err != nil {
+	if _, _, err := LoadOrCreateLeafCert(dir); err != nil {
 		t.Fatalf("corrupt pair should be regenerated, got %v", err)
+	}
+}
+
+func TestCAFingerprintIsValid(t *testing.T) {
+	dir := t.TempDir()
+	_, ca, err := LoadOrCreateLeafCert(dir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(ca.Fingerprint) != 64 {
+		t.Fatalf("fingerprint is %d chars, want 64 hex chars", len(ca.Fingerprint))
+	}
+	// Fingerprint should be stable
+	_, ca2, err := LoadOrCreateLeafCert(dir)
+	if err != nil {
+		t.Fatalf("second load: %v", err)
+	}
+	if ca.Fingerprint != ca2.Fingerprint {
+		t.Fatal("CA fingerprint not stable across loads")
 	}
 }
 

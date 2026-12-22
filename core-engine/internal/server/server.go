@@ -12,7 +12,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -24,21 +26,30 @@ import (
 
 // Config is everything the engine needs to answer a request.
 type Config struct {
-	Pin       string
-	RoomHash  string
-	Name      string
-	PeerID    string
-	Kind      string
-	Version   string
-	Web       fs.FS
-	Discovery *discovery.Discovery
+	Pin           string
+	RoomHash      string
+	Name          string
+	PeerID        string
+	Kind          string
+	Version       string
+	Web           fs.FS
+	Discovery     *discovery.Discovery
+	PairToken     security.PairToken
+	HTTPOnly      bool
+	PrimaryIP     string
+	CAFingerprint string
+	CACertPath    string // filesystem path to ca.pem, for host-only download
 }
 
 // Engine holds one room for the lifetime of the process.
 type Engine struct {
-	cfg     Config
-	hub     *hub
-	started time.Time
+	cfg       Config
+	hub       *hub
+	started   time.Time
+	pinRL     *pinRateLimiter
+	pairMu    sync.Mutex
+	pairToken security.PairToken
+	pairUsed  bool
 }
 
 // New builds the engine. A nil Discovery is fine: browsers on this machine
@@ -47,7 +58,14 @@ func New(cfg Config) *Engine {
 	if cfg.Kind == "" {
 		cfg.Kind = "host"
 	}
-	return &Engine{cfg: cfg, hub: newHub(), started: time.Now()}
+	e := &Engine{
+		cfg:       cfg,
+		hub:       newHub(),
+		started:   time.Now(),
+		pinRL:     newPinRateLimiter(),
+		pairToken: cfg.PairToken,
+	}
+	return e
 }
 
 // Handler returns the full HTTP surface, ready for http.Server.
@@ -55,6 +73,9 @@ func (e *Engine) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", e.handleHealth)
 	mux.HandleFunc("GET /api/room", e.handleRoom)
+	mux.HandleFunc("GET /api/pair", e.handlePair)
+	mux.HandleFunc("GET /api/ca-fingerprint", e.handleCAFingerprint)
+	mux.HandleFunc("GET /api/ca.crt", e.handleCACert)
 	mux.HandleFunc("GET /api/peers", e.handlePeers)
 	mux.HandleFunc("/ws", e.handleWS)
 	mux.Handle("/", clientHandler(e.cfg.Web))
@@ -146,10 +167,70 @@ func (e *Engine) handleRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := map[string]string{"pin": e.cfg.Pin}
+	e.pairMu.Lock()
+	if e.pairToken.Token != "" && !e.pairUsed {
+		body["pair"] = e.pairToken.Token
+	}
+	e.pairMu.Unlock()
 	if ip := lan.PrimaryIPv4(); ip != nil {
 		body["primary"] = ip.String()
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// handlePair issues a new one-time pairing token. Only accessible from the
+// host machine (same machine running the engine).
+func (e *Engine) handlePair(w http.ResponseWriter, r *http.Request) {
+	if !isLocalRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "pair tokens can only be generated on the host device",
+		})
+		return
+	}
+	token := security.GeneratePairToken(e.cfg.Pin)
+	e.pairMu.Lock()
+	e.pairToken = token
+	e.pairUsed = false
+	e.pairMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]string{
+		"token": token.Token,
+	})
+}
+
+// handleCAFingerprint returns the CA's SPKI fingerprint for certificate pinning.
+// Public endpoint - no auth required, used by clients to verify server identity.
+func (e *Engine) handleCAFingerprint(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{
+		"fingerprint": e.cfg.CAFingerprint,
+	})
+}
+
+// handleCACert returns the full CA certificate (PEM) for manual installation.
+// Host-only access.
+func (e *Engine) handleCACert(w http.ResponseWriter, r *http.Request) {
+	if !isLocalRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "CA certificate is only downloadable on the host device",
+		})
+		return
+	}
+	if e.cfg.CACertPath == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "CA certificate not found",
+		})
+		return
+	}
+	pemData, err := os.ReadFile(e.cfg.CACertPath)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error": "CA certificate not found",
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Header().Set("Content-Disposition", "attachment; filename=ca.crt")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pemData)
 }
 
 func (e *Engine) handlePeers(w http.ResponseWriter, r *http.Request) {
@@ -172,12 +253,30 @@ func (e *Engine) handlePeers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleWS(w http.ResponseWriter, r *http.Request) {
+	// Origin check: reject cross-origin requests (except same-origin or localhost).
+	origin := r.Header.Get("Origin")
+	if origin != "" {
+		if !e.isAllowedOrigin(origin) {
+			log.Printf("ws rejected: origin %q not allowed", origin)
+			http.Error(w, "Origin not allowed", http.StatusForbidden)
+			return
+		}
+	}
+
+	// Host check: reject requests to unexpected Host headers (DNS rebinding defense).
+	host := r.Host
+	if !e.isAllowedHost(host) {
+		log.Printf("ws rejected: host %q not allowed", host)
+		http.Error(w, "Host not allowed", http.StatusForbidden)
+		return
+	}
+
 	conn, rw, _, err := ws.UpgradeHTTP(r, w)
 	if err != nil {
 		return
 	}
 
-	p := newPeer(conn, rw, r.RemoteAddr)
+	p := newPeer(conn, rw, r.RemoteAddr, r.TLS != nil)
 	joined := false
 	defer func() {
 		if joined {
@@ -198,10 +297,72 @@ func (e *Engine) handleWS(w http.ResponseWriter, r *http.Request) {
 	e.readLoop(p)
 }
 
+// isAllowedOrigin returns true if the Origin header is acceptable.
+// Same-origin, localhost, and our own LAN IPs are allowed.
+func (e *Engine) isAllowedOrigin(origin string) bool {
+	// Normalize origin (remove trailing slash)
+	origin = strings.TrimSuffix(origin, "/")
+
+	// Allow same-origin
+	if origin == "https://"+e.cfg.PrimaryIP+":8443" || origin == "http://"+e.cfg.PrimaryIP+":8080" {
+		return true
+	}
+
+	// Allow localhost origins
+	if strings.HasPrefix(origin, "https://localhost:") ||
+		strings.HasPrefix(origin, "http://localhost:") ||
+		strings.HasPrefix(origin, "https://127.0.0.1:") ||
+		strings.HasPrefix(origin, "http://127.0.0.1:") ||
+		strings.HasPrefix(origin, "https://[::1]:") ||
+		strings.HasPrefix(origin, "http://[::1]:") {
+		return true
+	}
+
+	// Allow our LAN IPs
+	for _, ip := range lan.LocalIPv4s() {
+		if strings.HasPrefix(origin, "https://"+ip.String()+":") ||
+			strings.HasPrefix(origin, "http://"+ip.String()+":") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isAllowedHost returns true if the Host header is acceptable.
+// Localhost and our LAN IPs are allowed.
+func (e *Engine) isAllowedHost(host string) bool {
+	host, _, _ = net.SplitHostPort(host)
+
+	// localhost
+	if host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1" {
+		return true
+	}
+
+	// Our LAN IPs
+	for _, ip := range lan.LocalIPv4s() {
+		if ip.String() == host {
+			return true
+		}
+	}
+
+	// Our primary IP
+	if e.cfg.PrimaryIP != "" && host == e.cfg.PrimaryIP {
+		return true
+	}
+
+	return false
+}
+
 // join reads hellos until one is acceptable. Nothing is written through the
 // queue yet: no writer goroutine exists, so handshake replies go out inline.
 func (e *Engine) join(p *peer) error {
 	_ = p.conn.SetReadDeadline(time.Now().Add(helloTimeout))
+
+	clientIP := p.addr
+	if host, _, err := net.SplitHostPort(p.addr); err == nil {
+		clientIP = host
+	}
 
 	for attempt := 0; attempt < joinAttempts; {
 		msg, err := readMessage(p)
@@ -216,9 +377,23 @@ func (e *Engine) join(p *peer) error {
 			p.writeInline(errorMessage("expected_hello", `the first message must be {"type":"hello"}`))
 			continue
 		}
-		if !e.checkRoom(msg.Room) {
+
+		// Check rate limit for PIN-based joins (not for pair tokens)
+		usedPair := msg.Pair != ""
+		if !usedPair {
+			if !e.pinRL.allow(clientIP) {
+				p.writeInline(errorMessage("rate_limited", "too many PIN attempts, try again later"))
+				attempt++
+				continue
+			}
+		}
+
+		if !e.checkRoom(msg.Room, msg.Pair) {
 			attempt++
-			p.writeInline(errorMessage("bad_room", "room PIN does not match"))
+			if !usedPair {
+				e.pinRL.recordFailure(clientIP)
+			}
+			p.writeInline(errorMessage("bad_room", "room PIN or pair token does not match"))
 			continue
 		}
 		if !validPeerID(msg.PeerID) {
@@ -270,6 +445,10 @@ func (e *Engine) readLoop(p *peer) {
 
 		switch msg.Type {
 		case "clipboard":
+			if !p.secure {
+				p.sendJSON(errorMessage("insecure_transport", "clipboard is disabled over plain HTTP; use HTTPS"))
+				continue
+			}
 			if len(msg.Text) == 0 {
 				continue
 			}
@@ -304,9 +483,22 @@ func (e *Engine) readLoop(p *peer) {
 	}
 }
 
-// checkRoom accepts either the PIN itself (typed by a person) or the room hash
-// (carried by a pairing link).
-func (e *Engine) checkRoom(room string) bool {
+func (e *Engine) checkRoom(room, pair string) bool {
+	// First try pair token (single-use, TTL protected)
+	if pair != "" {
+		e.pairMu.Lock()
+		defer e.pairMu.Unlock()
+		if !e.pairUsed {
+			incoming := security.PairToken{Token: pair, Room: e.cfg.Pin}
+			if security.ValidatePairToken(e.pairToken, incoming) {
+				e.pairUsed = true
+				return true
+			}
+		}
+		return false
+	}
+
+	// Fall back to PIN/room hash
 	room = strings.TrimSpace(room)
 	if room == "" {
 		return false
@@ -353,4 +545,101 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// --- PIN Rate Limiter ------------------------------------------------------
+
+// pinRateLimiter tracks failed PIN attempts per IP and globally.
+type pinRateLimiter struct {
+	mu              sync.Mutex
+	byIP            map[string]*ipRateState
+	globalFailures  int
+	globalLockUntil time.Time
+}
+
+// ipRateState holds per-IP attempt tracking.
+type ipRateState struct {
+	attempts    int
+	windowStart time.Time
+	lockedUntil time.Time
+}
+
+const (
+	pinRateLimitWindow   = time.Minute
+	pinRateLimitMax      = 10 // max attempts per window
+	pinGlobalMaxFailures = 20 // global failures before lockout
+	pinLockoutDuration   = 15 * time.Minute
+)
+
+func newPinRateLimiter() *pinRateLimiter {
+	return &pinRateLimiter{
+		byIP: make(map[string]*ipRateState),
+	}
+}
+
+// allow returns true if the IP is allowed to attempt a PIN join.
+func (r *pinRateLimiter) allow(ip string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Check global lockout
+	if time.Now().Before(r.globalLockUntil) {
+		return false
+	}
+	// A finished lockout starts with a clean global count, otherwise the next
+	// single failure would re-lock the room immediately.
+	if !r.globalLockUntil.IsZero() {
+		r.globalLockUntil = time.Time{}
+		r.globalFailures = 0
+	}
+
+	state, ok := r.byIP[ip]
+	if !ok {
+		return true
+	}
+
+	// Check IP lockout
+	if time.Now().Before(state.lockedUntil) {
+		return false
+	}
+
+	// Reset window if expired
+	if time.Since(state.windowStart) > pinRateLimitWindow {
+		state.attempts = 0
+		state.windowStart = time.Now()
+	}
+
+	return state.attempts < pinRateLimitMax
+}
+
+// recordFailure records a failed PIN attempt for the IP.
+func (r *pinRateLimiter) recordFailure(ip string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	state, ok := r.byIP[ip]
+	if !ok {
+		state = &ipRateState{windowStart: now}
+		r.byIP[ip] = state
+	}
+
+	// Reset window if expired
+	if time.Since(state.windowStart) > pinRateLimitWindow {
+		state.attempts = 0
+		state.windowStart = now
+	}
+
+	state.attempts++
+
+	// Lock IP if exceeded
+	if state.attempts >= pinRateLimitMax {
+		state.lockedUntil = now.Add(pinLockoutDuration)
+	}
+
+	// Track global failures
+	r.globalFailures++
+	if r.globalFailures >= pinGlobalMaxFailures {
+		r.globalLockUntil = now.Add(pinLockoutDuration)
+	}
 }

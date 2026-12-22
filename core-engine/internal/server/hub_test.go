@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net"
 	"net/http/httptest"
@@ -22,17 +23,18 @@ const testPin = "4829"
 func testEngine(t *testing.T) (*Engine, *httptest.Server) {
 	t.Helper()
 	engine := New(Config{
-		Pin:      testPin,
-		RoomHash: security.RoomHash(testPin),
-		Name:     "Host",
-		PeerID:   "host",
-		Kind:     "host",
-		Version:  "test",
+		Pin:       testPin,
+		RoomHash:  security.RoomHash(testPin),
+		Name:      "Host",
+		PeerID:    "host",
+		Kind:      "host",
+		Version:   "test",
+		PairToken: security.GeneratePairToken(testPin),
 		Web: fstest.MapFS{
 			"index.html": &fstest.MapFile{Data: []byte("<!doctype html><title>LAN-Sync</title>")},
 		},
 	})
-	srv := httptest.NewServer(engine.Handler())
+	srv := httptest.NewTLSServer(engine.Handler())
 	t.Cleanup(func() {
 		srv.Close()
 		engine.Close()
@@ -53,7 +55,8 @@ func (c *testClient) Write(p []byte) (int, error) { return c.conn.Write(p) }
 func dialWS(t *testing.T, srv *httptest.Server) *testClient {
 	t.Helper()
 	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
-	conn, r, _, err := ws.Dial(context.Background(), url)
+	d := ws.Dialer{TLSConfig: &tls.Config{InsecureSkipVerify: true}}
+	conn, r, _, err := d.Dial(context.Background(), url)
 	if err != nil {
 		t.Fatalf("dial %s: %v", url, err)
 	}
@@ -215,13 +218,13 @@ func TestOversizedFrameIsRejected(t *testing.T) {
 	c := dialWS(t, srv)
 	c.hello(t, "phone", "Phone")
 
-	if err := wsutil.WriteClientText(c.conn, []byte(strings.Repeat("x", maxMessage+1024))); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-
-	_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if b, err := wsutil.ReadServerText(c); err == nil {
-		t.Fatalf("socket stayed open after an oversized frame: %q", b)
+	// The server may close the socket mid-write over TLS; either outcome
+	// (write error or read error) proves the oversized frame was rejected.
+	if err := wsutil.WriteClientText(c.conn, []byte(strings.Repeat("x", maxMessage+1024))); err == nil {
+		_ = c.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if b, err := wsutil.ReadServerText(c); err == nil {
+			t.Fatalf("socket stayed open after an oversized frame: %q", b)
+		}
 	}
 }
 

@@ -3,6 +3,7 @@ package security
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizePin(t *testing.T) {
@@ -61,5 +62,26 @@ func TestRandomPinIsUsable(t *testing.T) {
 	}
 	if len(seen) < 50 {
 		t.Fatalf("only %d unique PINs in 200 draws, entropy looks broken", len(seen))
+	}
+}
+
+func TestPairTokenValidation(t *testing.T) {
+	stored := GeneratePairToken("4829")
+	if !ValidatePairToken(stored, PairToken{Token: stored.Token, Room: "4829"}) {
+		t.Fatal("valid token rejected")
+	}
+	if ValidatePairToken(stored, PairToken{Token: stored.Token, Room: "0000"}) {
+		t.Fatal("token accepted for the wrong room")
+	}
+	if ValidatePairToken(stored, PairToken{Token: strings.Repeat("0", 32), Room: "4829"}) {
+		t.Fatal("wrong token accepted")
+	}
+	expired := stored
+	expired.Expires = time.Now().Add(-time.Second)
+	if ValidatePairToken(expired, PairToken{Token: expired.Token, Room: "4829"}) {
+		t.Fatal("expired token accepted")
+	}
+	if ValidatePairToken(PairToken{}, PairToken{}) {
+		t.Fatal("empty token accepted")
 	}
 }

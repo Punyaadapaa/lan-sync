@@ -38,6 +38,9 @@ type peer struct {
 	conn net.Conn
 	rw   *bufio.ReadWriter
 	addr string
+	// secure is true when the WebSocket arrived over TLS. Clipboard text is
+	// refused on plain HTTP so it never crosses the LAN in the clear.
+	secure bool
 
 	id   string
 	name string
@@ -49,13 +52,14 @@ type peer struct {
 	closeOnce sync.Once
 }
 
-func newPeer(conn net.Conn, rw *bufio.ReadWriter, addr string) *peer {
+func newPeer(conn net.Conn, rw *bufio.ReadWriter, addr string, secure bool) *peer {
 	return &peer{
-		conn: conn,
-		rw:   rw,
-		addr: addr,
-		out:  make(chan []byte, outQueue),
-		done: make(chan struct{}),
+		conn:   conn,
+		rw:     rw,
+		addr:   addr,
+		secure: secure,
+		out:    make(chan []byte, outQueue),
+		done:   make(chan struct{}),
 	}
 }
 
@@ -214,6 +218,7 @@ type peerInfo struct {
 type inbound struct {
 	Type   string          `json:"type"`
 	Room   string          `json:"room,omitempty"`
+	Pair   string          `json:"pair,omitempty"`
 	PeerID string          `json:"peerId,omitempty"`
 	Name   string          `json:"name,omitempty"`
 	Kind   string          `json:"kind,omitempty"`

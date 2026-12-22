@@ -4,6 +4,7 @@ web-client/dist/
 core-engine/web-dist/*
 !core-engine/web-dist/.gitkeep
 core-engine/*.exe
+core-engine/*.exe~
 core-engine/lansync
 
 # Local logs and OS noise
@@ -11,7 +12,5 @@ core-engine/lansync
 .DS_Store
 Thumbs.db
 
-# Backup and dev-only files
-web-client/.bak-shadcn/
-web-client/scripts/
-ide.md
+# Runtime and test data
+.test-data*/
