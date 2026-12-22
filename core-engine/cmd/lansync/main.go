@@ -27,7 +27,7 @@ import (
 	"github.com/lansync/core-engine/internal/server"
 )
 
-const version = "0.1.0"
+var version = "0.1.0"
 
 func main() {
 	httpsAddr := flag.String("https", ":8443", "HTTPS/WSS listen address; empty disables it")
@@ -96,6 +96,7 @@ func main() {
 	engine := server.New(server.Config{
 		Pin:           pin,
 		RoomHash:      roomHash,
+		PinFile:       filepath.Join(dir, "pin"),
 		Name:          name,
 		PeerID:        selfID,
 		Kind:          "host",
@@ -187,13 +188,7 @@ func resolvePin(dir, flagPin string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(path, []byte(pin+"\n"), 0o600); err != nil {
-		return "", err
-	}
-	return pin, nil
+	return pin, security.SavePin(path, pin)
 }
 
 func announcePort(httpsAddr, httpAddr string) int {
@@ -236,7 +231,8 @@ func printBanner(pin, name, httpsAddr, httpAddr string, discovered bool, primary
 		fmt.Printf("Discovery  off — only browsers on this machine can join\n")
 	}
 	fmt.Printf("CA Fingerprint %s\n", caFingerprint)
-	fmt.Printf("Certificate is signed by LAN-Sync Root CA.\n\n")
+	fmt.Printf("Certificate is signed by LAN-Sync Root CA.\n")
+	fmt.Printf("Rotate PIN  host UI (shield button), or restart with -pin <4-8 digits>.\n\n")
 }
 
 func portOf(addr string) string {

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -34,11 +36,57 @@ func NormalizePin(pin string) (string, error) {
 	return p, nil
 }
 
-// RoomHash is the value peers compare during discovery. The PIN never leaves
-// the device: only this hash is announced over UDP.
+// RoomHash is what clients send in the WebSocket hello instead of the raw
+// PIN. It is never announced over UDP, so it cannot be captured and
+// brute-forced offline.
 func RoomHash(pin string) string {
 	sum := sha256.Sum256([]byte(roomSalt + pin))
 	return hex.EncodeToString(sum[:])
+}
+
+// SavePin writes pin to path atomically with 0600 permissions. It validates
+// the PIN first so a bad value never replaces a working file.
+func SavePin(path, pin string) error {
+	pin, err := NormalizePin(pin)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".pin-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.WriteString(pin + "\n"); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // RandomPin returns a 6-digit PIN from a CSPRNG. 4 digits are still accepted

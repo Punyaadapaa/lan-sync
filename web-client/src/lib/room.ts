@@ -22,6 +22,20 @@ export function isPin(value: string): boolean {
   return PIN_RE.test(value)
 }
 
+const ipv4 = /^\d{1,3}(\.\d{1,3}){3}$/
+const privateLan = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/
+
+// A pairing link built from localhost or a non-LAN address (such as Tailscale)
+// is useless to a phone; swap in the machine's LAN address.
+export function pairingOrigin(primaryIp: string | null): string {
+  const { hostname, protocol, port } = window.location
+  const loopback =
+    hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]'
+  const offLan = ipv4.test(hostname) && !privateLan.test(hostname)
+  if (!primaryIp || (!loopback && !offLan)) return window.location.origin
+  return `${protocol}//${primaryIp}${port ? `:${port}` : ''}`
+}
+
 // Pair token: 128-bit hex string (32 chars)
 const PAIR_RE = /^[a-f0-9]{32}$/
 

@@ -1,6 +1,9 @@
 package security
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -86,5 +89,50 @@ func TestPairTokenValidation(t *testing.T) {
 	}
 	if ValidatePairToken(PairToken{}, PairToken{}) {
 		t.Fatal("empty token accepted")
+	}
+}
+
+func TestSavePinAtomicAndValidated(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "pin")
+	if err := SavePin(path, "482901"); err != nil {
+		t.Fatalf("SavePin: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "482901\n" {
+		t.Fatalf("pin file = %q", got)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("pin mode = %o, want 600", perm)
+		}
+	}
+
+	if err := SavePin(path, "not-a-pin"); err == nil {
+		t.Fatal("invalid pin accepted")
+	}
+	got, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "482901\n" {
+		t.Fatalf("invalid pin changed the file to %q", got)
+	}
+
+	if err := SavePin(path, "12345678"); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "12345678\n" {
+		t.Fatalf("pin file after overwrite = %q", got)
 	}
 }
