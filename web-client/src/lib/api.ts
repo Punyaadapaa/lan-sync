@@ -6,6 +6,9 @@ export interface PeerInfo {
   kind: string
   addr?: string
   source?: 'lan' | 'browser'
+  deviceId?: string
+  caps?: string[]
+  protocolVersion?: number
 }
 
 export interface PeersResponse {

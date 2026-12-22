@@ -3,7 +3,7 @@ import { partialName } from './paths.ts'
 
 // Minimal File System Access / OPFS shapes missing from the DOM lib.
 export interface WritableStreamLike {
-  write(input: Uint8Array | { type: 'write'; position: number; data: Uint8Array }): Promise<void>
+  write(input: Uint8Array | ArrayBuffer | { type: 'write'; position: number; data: Uint8Array }): Promise<void>
   write(input: { type: 'truncate'; size: number } | { type: 'seek'; position: number }): Promise<void>
   close(): Promise<void>
   abort?(): Promise<void>
@@ -46,6 +46,7 @@ export interface PartialRecord {
   opfsName?: string
   createdAt: number
   updatedAt: number
+  status: 'paused' | 'running' | 'complete' | 'failed' | 'canceled'
 }
 
 const DB_NAME = 'lansync-partials'
@@ -226,6 +227,13 @@ export async function removePartial(key: string): Promise<void> {
   memory.delete(key)
   await tx('readwrite', (store) => store.delete(key))
   if (existing?.opfsName) await removeOpfsPartial(existing.opfsName)
+}
+
+// Drops only the resume metadata after the file is complete. Used when the
+// finished bytes still back an in-page download URL (OPFS fallback).
+export async function clearPartialMeta(key: string): Promise<void> {
+  memory.delete(key)
+  await tx('readwrite', (store) => store.delete(key))
 }
 
 export async function getPartial(key: string): Promise<PartialRecord | null> {

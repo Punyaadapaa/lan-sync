@@ -1,31 +1,43 @@
 import { useRef, useState, type DragEvent } from 'react'
-import { ArrowDownLeft, ArrowUpRight, Check, HardDrive, UploadCloud, X } from 'lucide-react'
+import { ArrowDownLeft, ArrowUpRight, Check, HardDrive, Pause, Trash2, UploadCloud, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
 import { formatBytes, formatSpeed } from '@/lib/format'
 import { BLOB_MAX_BYTES, isActive, supportsDiskStreaming, transferPercent, type Transfer } from '@/lib/transfer'
+import { partialAge, type PartialRecord } from '@/lib/partials'
+import { partialPercent } from '@/lib/transferProtocol'
 
 export default function TransferCard({
   transfers,
+  partials,
+  canResume,
   targetName,
   connected,
   onPick,
   onDrop,
   onCancel,
+  onDiscard,
   onDismiss,
   onAccept,
   onReject,
+  onRemovePartial,
+  onClearPartials,
 }: {
   transfers: Transfer[]
+  partials: PartialRecord[]
+  canResume: boolean
   targetName?: string
   connected: boolean
   onPick: () => void
   onDrop: (files: File[]) => void
   onCancel: (id: string) => void
+  onDiscard: (id: string) => void
   onDismiss: (id: string) => void
-  onAccept: (id: string) => void
+  onAccept: (id: string, mode?: 'resume' | 'restart') => void
   onReject: (id: string) => void
+  onRemovePartial: (key: string) => void
+  onClearPartials: () => void
 }) {
   const [dragging, setDragging] = useState(false)
   const dragDepth = useRef(0)
@@ -61,9 +73,11 @@ export default function TransferCard({
 
   const meta = (t: Transfer) => {
     if (t.state === 'pending') return 'Waiting for your approval'
-    if (t.state === 'queued') return 'Waiting for the direct link'
+    if (t.state === 'queued') return 'Waiting in queue'
+    if (t.state === 'preparing') return 'Preparing file (hashing blocks)…'
     if (t.state === 'connecting') return 'Opening the direct link'
     if (t.state === 'verifying') return 'Verifying SHA-256 checksum'
+    if (t.state === 'interrupted') return t.error ?? 'Interrupted — partial data saved'
     const size = `${formatBytes(t.bytes)} / ${formatBytes(t.size)}`
     const speed = t.speed > 0 ? ` · ${formatSpeed(t.speed)}` : ''
     return `${size}${speed}`
@@ -110,14 +124,28 @@ export default function TransferCard({
                   {transferPercent(current)}%
                 </span>
                 {current.state !== 'pending' && (
-                  <button
-                    type="button"
-                    onClick={() => onCancel(current.id)}
-                    aria-label={`Cancel ${current.name}`}
-                    className="size-6 inline-flex items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--raised)] hover:text-[var(--primary)] transition-colors cursor-pointer"
-                  >
-                    <X className="size-3.5" />
-                  </button>
+                  <>
+                    {current.direction === 'receive' && (
+                      <button
+                        type="button"
+                        onClick={() => onDiscard(current.id)}
+                        aria-label={`Discard partial and cancel ${current.name}`}
+                        title="Discard partial data"
+                        className="size-6 inline-flex items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--raised)] hover:text-[var(--destructive)] transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onCancel(current.id)}
+                      aria-label={`Pause ${current.name}`}
+                      title={current.direction === 'receive' ? 'Pause (keep partial data)' : 'Pause'}
+                      className="size-6 inline-flex items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--raised)] hover:text-[var(--primary)] transition-colors cursor-pointer"
+                    >
+                      {current.direction === 'receive' ? <Pause className="size-3.5" /> : <X className="size-3.5" />}
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -139,26 +167,42 @@ export default function TransferCard({
             {current.state === 'pending' && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] pt-2.5">
                 <p className="text-[11px] text-[var(--secondary)]">
-                  {supportsDiskStreaming()
-                    ? 'You will choose where to save it.'
-                    : `Buffered in browser memory, max ${Math.round(BLOB_MAX_BYTES / (1024 * 1024))} MB.`}
+                  {current.resume
+                    ? `Partial data found: ${current.resume.percent}% saved (${formatBytes(current.resume.savedBytes)}, ${partialAge({ updatedAt: current.resume.updatedAt })}).`
+                    : supportsDiskStreaming()
+                    ? canResume
+                      ? 'You will choose where to save it. Interrupted transfers can be resumed.'
+                      : 'You will choose where to save it. Resume is unavailable in this browser.'
+                    : canResume
+                    ? `Kept in browser storage, max ${Math.round(BLOB_MAX_BYTES / (1024 * 1024))} MB per file.`
+                    : `Buffered in browser memory, max ${Math.round(BLOB_MAX_BYTES / (1024 * 1024))} MB. Resume is unavailable in this browser.`}
                 </p>
-                <div className="flex gap-1.5">
+                <div className="flex flex-wrap gap-1.5">
                   <Button
                     size="sm"
                     variant="ghost"
                     onClick={() => onReject(current.id)}
                     className="h-7 rounded-[8px] border border-[var(--border)] px-2.5 text-[11px] font-medium text-[var(--primary)] hover:bg-[var(--raised)]"
                   >
-                    Decline
+                    {current.resume ? 'Delete partial' : 'Decline'}
                   </Button>
+                  {current.resume && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => onAccept(current.id, 'restart')}
+                      className="h-7 rounded-[8px] border border-[var(--border)] px-2.5 text-[11px] font-medium text-[var(--primary)] hover:bg-[var(--raised)]"
+                    >
+                      Start over
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => onAccept(current.id)}
+                    onClick={() => onAccept(current.id, current.resume ? 'resume' : 'restart')}
                     className="h-7 rounded-[8px] bg-[var(--primary)] px-2.5 text-[11px] font-medium text-[var(--canvas)] hover:opacity-90"
                   >
-                    Accept
+                    {current.resume ? `Resume (${current.resume.percent}%)` : 'Accept'}
                   </Button>
                 </div>
               </div>
@@ -217,6 +261,46 @@ export default function TransferCard({
       </CardContent>
 
       <CardFooter className="flex-col items-stretch border-t border-[var(--border)] p-4 bg-[var(--canvas)]/30 space-y-2">
+        {partials.length > 0 && (
+          <div className="mb-2 space-y-1 border-b border-[var(--border)] pb-2">
+            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--muted)]">
+              <span>UNFINISHED TRANSFERS · EXPIRE AFTER 7 DAYS</span>
+              <button
+                type="button"
+                onClick={onClearPartials}
+                className="rounded-[6px] px-1.5 py-0.5 text-[10px] font-medium text-[var(--destructive)] hover:bg-[var(--raised)]"
+              >
+                Clear all
+              </button>
+            </div>
+            <ul className="space-y-1">
+              {partials.map((p) => (
+                <li key={p.key} className="flex items-center gap-2 rounded-[8px] px-1.5 py-1 hover:bg-[var(--raised)]/50">
+                  <Pause className="size-3.5 shrink-0 text-[var(--muted)]" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[11px] font-medium text-[var(--primary)]">{p.path ?? p.name}</p>
+                    <p className="truncate font-mono text-[10px] text-[var(--muted)]">
+                      {partialPercent(p)}% saved · {formatBytes(p.size)} · {partialAge(p)} · {p.backend === 'opfs' ? 'browser storage' : 'file'}
+                    </p>
+                  </div>
+                  {p.backend === 'opfs' && (
+                    <span className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-text)]">
+                      .lansync-part
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onRemovePartial(p.key)}
+                    aria-label={`Remove partial data for ${p.name}`}
+                    className="size-5 shrink-0 inline-flex items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--raised)] hover:text-[var(--destructive)]"
+                  >
+                    <Trash2 className="size-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div className="flex items-center justify-between text-[11px] font-medium text-[var(--muted)]">
           <span>COMPLETED IN THIS SESSION</span>
         </div>
@@ -238,6 +322,8 @@ export default function TransferCard({
                     {formatBytes(t.size)} ·{' '}
                     {t.state === 'verified' ? (
                       <span className="text-[var(--success)]">verified</span>
+                    ) : t.state === 'interrupted' ? (
+                      <span className="text-[var(--accent-text)]">{t.error ?? 'interrupted — partial saved'}</span>
                     ) : t.state === 'failed' ? (
                       <span className="text-[var(--destructive)]">{t.error ?? 'failed'}</span>
                     ) : (

@@ -46,6 +46,10 @@ type peer struct {
 	name string
 	kind string
 
+	deviceID string
+	caps     []string
+	proto    int
+
 	out       chan []byte
 	done      chan struct{}
 	wmu       sync.Mutex
@@ -195,7 +199,16 @@ func (h *hub) infos() []peerInfo {
 }
 
 func (p *peer) info() peerInfo {
-	return peerInfo{ID: p.id, Name: p.name, Kind: p.kind, Addr: hostOnly(p.addr), Source: "browser"}
+	return peerInfo{
+		ID:              p.id,
+		Name:            p.name,
+		Kind:            p.kind,
+		Addr:            hostOnly(p.addr),
+		Source:          "browser",
+		DeviceID:        p.deviceID,
+		Caps:            p.caps,
+		ProtocolVersion: p.proto,
+	}
 }
 
 func hostOnly(addr string) string {
@@ -208,23 +221,29 @@ func hostOnly(addr string) string {
 // --- wire protocol -------------------------------------------------------
 
 type peerInfo struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Kind   string `json:"kind"`
-	Addr   string `json:"addr,omitempty"`
-	Source string `json:"source,omitempty"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	Addr            string   `json:"addr,omitempty"`
+	Source          string   `json:"source,omitempty"`
+	DeviceID        string   `json:"deviceId,omitempty"`
+	Caps            []string `json:"caps,omitempty"`
+	ProtocolVersion int      `json:"protocolVersion,omitempty"`
 }
 
 type inbound struct {
-	Type   string          `json:"type"`
-	Room   string          `json:"room,omitempty"`
-	Pair   string          `json:"pair,omitempty"`
-	PeerID string          `json:"peerId,omitempty"`
-	Name   string          `json:"name,omitempty"`
-	Kind   string          `json:"kind,omitempty"`
-	To     string          `json:"to,omitempty"`
-	Data   json.RawMessage `json:"data,omitempty"`
-	Text   string          `json:"text,omitempty"`
+	Type     string          `json:"type"`
+	Room     string          `json:"room,omitempty"`
+	Pair     string          `json:"pair,omitempty"`
+	PeerID   string          `json:"peerId,omitempty"`
+	DeviceID string          `json:"deviceId,omitempty"`
+	Caps     []string        `json:"caps,omitempty"`
+	Protocol int             `json:"protocolVersion,omitempty"`
+	Name     string          `json:"name,omitempty"`
+	Kind     string          `json:"kind,omitempty"`
+	To       string          `json:"to,omitempty"`
+	Data     json.RawMessage `json:"data,omitempty"`
+	Text     string          `json:"text,omitempty"`
 }
 
 type outbound struct {
@@ -282,6 +301,36 @@ func normalizeKind(kind string) string {
 		return kind
 	}
 	return "browser"
+}
+
+// cleanDeviceID accepts the same alphabet as peer ids; an empty result means
+// the peer is too old to announce a stable device id.
+func cleanDeviceID(id string) string {
+	if !validPeerID(id) {
+		return ""
+	}
+	return id
+}
+
+// cleanCaps keeps only known capabilities so a peer cannot grow its welcome
+// message without bound.
+func cleanCaps(caps []string) []string {
+	if len(caps) == 0 {
+		return nil
+	}
+	known := map[string]bool{"resume": true, "batch": true, "folder": true}
+	out := make([]string, 0, len(caps))
+	seen := make(map[string]bool, len(caps))
+	for _, c := range caps {
+		if known[c] && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+		if len(out) >= 8 {
+			break
+		}
+	}
+	return out
 }
 
 // readMessage decodes one JSON frame from the client. Control frames are

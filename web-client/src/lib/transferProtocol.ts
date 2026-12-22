@@ -20,6 +20,7 @@ export const SHA256_RE = /^[a-f0-9]{64}$/
 export interface FileOffer {
   transferId: string
   batchId?: string
+  sender?: string
   path?: string
   name: string
   size: number
@@ -75,6 +76,7 @@ export function offerFrom(raw: Record<string, unknown>): FileOffer {
   return {
     transferId: String(raw.transferId),
     batchId: typeof raw.batchId === 'string' ? raw.batchId : undefined,
+    sender: typeof raw.sender === 'string' ? raw.sender : undefined,
     path: typeof raw.path === 'string' ? raw.path : undefined,
     name: String(raw.name),
     size: Number(raw.size),
@@ -99,6 +101,64 @@ export function validateBlockHashes(offer: FileOffer, start: unknown, hashes: un
 // Same identity means the saved partial can be resumed. Name + size + full
 // hash + sender keep equal names with different contents apart, and keep one
 // peer from resuming another peer's partial.
+// --- missing-block runs -----------------------------------------------------
+
+export type BlockRun = [start: number, count: number]
+
+// Compact list of missing blocks: contiguous gaps collapse into [start, count]
+// runs so "need" messages stay small even for very large files.
+export function missingRuns(bitmap: BlockBitmap): BlockRun[] {
+  const runs: BlockRun[] = []
+  let start = -1
+  for (let i = 0; i <= bitmap.length; i++) {
+    const missing = i < bitmap.length && bitmap[i] !== 1
+    if (missing && start < 0) start = i
+    if (!missing && start >= 0) {
+      runs.push([start, i - start])
+      start = -1
+    }
+  }
+  return runs
+}
+
+export function expandRuns(runs: BlockRun[]): number[] {
+  const out: number[] = []
+  for (const [start, count] of runs) for (let i = 0; i < count; i++) out.push(start + i)
+  return out
+}
+
+// Validates the receiver's "need" message before the sender indexes the file.
+export function validateRuns(raw: unknown, blocks: number): BlockRun[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > blocks) return null
+  const runs: BlockRun[] = []
+  let prevEnd = -1
+  for (const item of raw) {
+    if (!Array.isArray(item) || item.length !== 2) return null
+    const start = item[0]
+    const count = item[1]
+    if (typeof start !== 'number' || typeof count !== 'number') return null
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(count)) return null
+    if (start < 0 || count <= 0 || start + count > blocks || start < prevEnd) return null
+    runs.push([start, count])
+    prevEnd = start + count
+  }
+  return runs
+}
+
+// One verified block is only accepted when its index is pending in the active
+// block and its hash matches the sender's manifest.
+export function acceptBlock(
+  hashes: string[],
+  bitmap: BlockBitmap,
+  index: number,
+  hash: string,
+): boolean {
+  if (!Number.isSafeInteger(index) || index < 0 || index >= bitmap.length) return false
+  if (hashes[index] !== hash) return false
+  bitmap[index] = 1
+  return true
+}
+
 export function partialKey(peerId: string, offer: Pick<FileOffer, 'name' | 'path' | 'size' | 'sha256'>): string {
   return [peerId, offer.path ?? offer.name, offer.size, offer.sha256].join('|')
 }

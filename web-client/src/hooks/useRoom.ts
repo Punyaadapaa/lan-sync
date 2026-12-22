@@ -14,6 +14,8 @@ import {
   type ConnStatus,
 } from '@/lib/room'
 import { TransferManager, type SignalPayload, type Transfer } from '@/lib/transfer'
+import { canResume } from '@/lib/partials'
+import type { PartialRecord } from '@/lib/partials'
 
 // 'required' means the engine answered 403: this device must be given the PIN.
 // 'unreachable' means no engine answered; the dashboard stays visible rather
@@ -39,6 +41,7 @@ export function useRoom() {
   const [clips, setClips] = useState<Clip[]>([])
   const [hash, setHash] = useState<string | null>(null)
   const [transfers, setTransfers] = useState<Transfer[]>([])
+  const [partials, setPartials] = useState<PartialRecord[]>([])
   const [chunksSent, setChunksSent] = useState(0)
 
   const [identity] = useState(thisDevice)
@@ -188,6 +191,7 @@ export function useRoom() {
       },
       onSignal: (to: string, data: SignalPayload) => socketRef.current?.sendSignal(to, data) ?? false,
       onNotice: (message: string) => toast.success(message),
+      onPartials: setPartials,
     })
     managerRef.current = manager
 
@@ -222,7 +226,14 @@ export function useRoom() {
   // Peer names are captured when a transfer starts or a file arrives.
   useEffect(() => {
     const roster = [...(self ? [self] : []), ...peers]
-    managerRef.current?.setPeers(roster.map((p) => ({ id: p.id, name: p.name })))
+    managerRef.current?.setPeers(
+      roster.map((p) => ({
+        id: p.id,
+        name: p.name,
+        deviceId: p.deviceId ?? p.id,
+        caps: p.caps,
+      })),
+    )
   }, [self, peers])
 
   const submitPin = useCallback((value: string) => {
@@ -268,16 +279,24 @@ export function useRoom() {
     return managerRef.current?.sendFiles(peerId, files) ?? 'The room link is closed.'
   }, [])
 
-  const cancelTransfer = useCallback((id: string) => {
-    managerRef.current?.cancel(id)
+  const cancelTransfer = useCallback((id: string, discard = false) => {
+    managerRef.current?.cancel(id, discard)
+  }, [])
+
+  const removePartial = useCallback((key: string) => {
+    void managerRef.current?.removePartial(key)
+  }, [])
+
+  const clearPartials = useCallback(() => {
+    void managerRef.current?.clearPartials()
   }, [])
 
   const dismissTransfer = useCallback((id: string) => {
     managerRef.current?.dismiss(id)
   }, [])
 
-  const acceptTransfer = useCallback((id: string) => {
-    void managerRef.current?.acceptTransfer(id)
+  const acceptTransfer = useCallback((id: string, mode: 'resume' | 'restart' = 'resume') => {
+    void managerRef.current?.acceptTransfer(id, mode)
   }, [])
 
   const rejectTransfer = useCallback((id: string) => {
@@ -312,12 +331,16 @@ export function useRoom() {
     roomHash: hash,
     clips,
     transfers,
+    partials,
+    canResume: canResume(),
     chunksSent,
     submitPin,
     sendClipboard,
     dismissClip,
     sendFiles,
     cancelTransfer,
+    removePartial,
+    clearPartials,
     dismissTransfer,
     acceptTransfer,
     rejectTransfer,
